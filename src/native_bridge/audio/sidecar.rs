@@ -305,11 +305,7 @@ impl CavernSupervisor {
         proc.send_frame(CMD_READ_FRAMES, &max_frames.to_le_bytes())?;
         match proc.recv_frame()? {
             (RESP_PCM, bytes) => {
-                out.clear();
-                out.reserve(bytes.len() / 4);
-                for chunk in bytes.chunks_exact(4) {
-                    out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-                }
+                decode_pcm_payload(&bytes, out)?;
                 Ok(true)
             }
             (RESP_EOF, _) => {
@@ -405,7 +401,7 @@ fn ensure_spawned(
     let mut cmd = Command::new(&bin);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         // Low-RAM .NET GC guardrails (also safe no-ops for NativeAOT).
         .env("DOTNET_gcServer", "0")
         .env("DOTNET_GCHeapHardLimit", "0x4000000"); // 64 MiB cap
@@ -426,6 +422,19 @@ fn ensure_spawned(
         .stdout
         .take()
         .ok_or_else(|| io::Error::other("Failed to open sidecar stdout"))?;
+    if let Some(stderr) = child.stderr.take() {
+        let _ = std::thread::Builder::new()
+            .name("void-cavern-stderr".into())
+            .spawn(move || {
+                use std::io::BufRead;
+                let reader = io::BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    if !line.trim().is_empty() {
+                        eprintln!("{line}");
+                    }
+                }
+            });
+    }
 
     let mut live = LiveProcess {
         child,
@@ -495,6 +504,27 @@ fn expect_ok(proc: &mut LiveProcess) -> io::Result<()> {
             "Unexpected sidecar response 0x{other:02X}"
         ))),
     }
+}
+
+/// Decodes little-endian interleaved stereo `f32` PCM from a `RESP_PCM` payload,
+/// verifying exact 8-byte stereo frame alignment and clamping/zeroing non-finite samples.
+fn decode_pcm_payload(bytes: &[u8], out: &mut Vec<f32>) -> io::Result<()> {
+    if bytes.len() % 8 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Sidecar PCM payload misaligned: {} bytes is not a multiple of 8 (stereo f32)",
+                bytes.len()
+            ),
+        ));
+    }
+    out.clear();
+    out.reserve(bytes.len() / 4);
+    for chunk in bytes.chunks_exact(4) {
+        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        out.push(if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 });
+    }
+    Ok(())
 }
 
 fn parse_metadata(payload: &[u8]) -> io::Result<AtmosMetadata> {
@@ -582,5 +612,20 @@ mod tests {
         sup.shutdown();
         CavernSupervisor::set_enabled(false);
         assert!(!sup.is_running());
+    }
+
+    #[test]
+    fn sanitizes_and_validates_pcm_frame_alignment() {
+        let mut payload = Vec::new();
+        for v in [0.25f32, -0.5, f32::NAN, f32::INFINITY, 3.5, -2.5] {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut out = Vec::new();
+        decode_pcm_payload(&payload, &mut out).unwrap();
+        assert_eq!(out, vec![0.25, -0.5, 0.0, 0.0, 1.0, -1.0]);
+
+        // Misaligned payload (not a multiple of 8 bytes) must be rejected
+        let bad = vec![0u8; 6];
+        assert!(decode_pcm_payload(&bad, &mut out).is_err());
     }
 }

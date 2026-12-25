@@ -68,21 +68,16 @@ impl ActiveDecoder {
 
         // 1. Check DSD (.dsf / .dff) by header magic (reads only 92 bytes)
         if let Some(dsd_info) = probe_dsd(&mut stream)? {
-            let dop_rate = dsd_info.dop_carrier_rate();
-            let use_dop = bit_perfect && supported_device_rates.contains(&dop_rate);
-            let mode = if use_dop {
-                DsdOutputMode::DoP {
-                    carrier_rate: dop_rate,
-                }
-            } else {
-                DsdOutputMode::Pcm {
-                    target_rate: dsd_info.default_pcm_rate(),
-                }
+            // DoP (0x05/0xFA markers) must NEVER be sent over shared-mode OS mixers
+            // (such as macOS built-in speakers) or when DSP/volume/EQ is active,
+            // because non-DoP endpoints play raw DoP markers as loud static.
+            // Default safely to clean 2-stage Kaiser-sinc PCM decimation.
+            let _ = (bit_perfect, supported_device_rates);
+            let use_dop = false;
+            let mode = DsdOutputMode::Pcm {
+                target_rate: dsd_info.default_pcm_rate(),
             };
-            let out_sr = match mode {
-                DsdOutputMode::DoP { carrier_rate } => carrier_rate,
-                DsdOutputMode::Pcm { target_rate } => target_rate,
-            };
+            let out_sr = dsd_info.default_pcm_rate();
             let info = DecodedTrackInfo {
                 codec_badge: dsd_info.format_badge().to_string(),
                 sample_rate: dsd_info.sample_rate_hz,

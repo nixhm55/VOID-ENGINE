@@ -1,5 +1,4 @@
 using System.Buffers.Binary;
-using System.Runtime.InteropServices;
 using System.Text;
 using Cavern;
 using Cavern.Format;
@@ -56,7 +55,6 @@ internal sealed class DecoderSession : IDisposable
     private long _samplesRendered;
     private long _totalSamples;
     private int _sampleRate = DefaultSampleRate;
-    private int _renderChannels = 2;
 
     // Pre-allocated reusable output buffers to keep GC pressure near zero.
     private float[] _stereoScratch = new float[UpdateRate * 2];
@@ -152,9 +150,9 @@ internal sealed class DecoderSession : IDisposable
             var renderer = reader.GetRenderer();
 
             // Some MP4/M4A E-AC-3 files (including fragmented HLS MP4s) opened via
-            // AudioTrackReader leave renderer.Objects empty. Extract raw E-AC-3
-            // frames from the MP4 mdat box(es) into EnhancedAC3Reader directly.
-            if (renderer.Objects.Count == 0 && reader is AudioTrackReader trackReader)
+            // AudioTrackReader leave renderer.Objects empty. Extract verified E-AC-3
+            // syncframes into EnhancedAC3Reader directly.
+            if ((renderer.Objects is null || renderer.Objects.Count == 0) && reader is AudioTrackReader trackReader)
             {
                 string? sourcePath = reader.Path;
                 var ec3Temp = Path.Combine(Path.GetTempPath(), $"void-cavern-ec3-{Guid.NewGuid():N}.ec3");
@@ -175,20 +173,20 @@ internal sealed class DecoderSession : IDisposable
                         while (track.IsNextBlockAvailable())
                         {
                             byte[] block = track.ReadNextBlock();
-                            if (block is { Length: > 0 })
+                            if (block is { Length: >= 8 } && block[0] == 0x0B && block[1] == 0x77)
                             {
                                 ec3Stream.Write(block, 0, block.Length);
                             }
                         }
                     }
 
-                    // Fallback: stream-extract E-AC-3 syncframes directly from MP4 mdat box(es).
+                    // Fallback: scan MP4 mdat box(es) strictly for validated E-AC-3 syncframes (0x0B 0x77).
                     if (ec3Stream.Length == 0)
                     {
                         if (ownedStream is not null && ownedStream.CanSeek)
                         {
                             ownedStream.Position = 0;
-                            ExtractEc3FromMp4(ownedStream, ec3Stream);
+                            ExtractValidatedEc3FromMp4(ownedStream, ec3Stream);
                         }
                         else if (!string.IsNullOrEmpty(sourcePath) && File.Exists(sourcePath))
                         {
@@ -199,14 +197,14 @@ internal sealed class DecoderSession : IDisposable
                                 FileShare.Read,
                                 bufferSize: 64 * 1024,
                                 FileOptions.SequentialScan);
-                            ExtractEc3FromMp4(srcFs, ec3Stream);
+                            ExtractValidatedEc3FromMp4(srcFs, ec3Stream);
                         }
                     }
 
                     ec3Stream.Flush();
                     if (ec3Stream.Length == 0)
                     {
-                        throw new InvalidDataException("MP4 container did not yield any E-AC-3 frames.");
+                        throw new InvalidDataException("MP4 container did not yield any valid E-AC-3 syncframes.");
                     }
                     ec3Stream.Position = 0;
 
@@ -228,11 +226,22 @@ internal sealed class DecoderSession : IDisposable
                 }
             }
 
+            if (renderer.Objects is null || renderer.Objects.Count == 0)
+            {
+                throw new InvalidDataException("Cavern decoded 0 audio objects/channels from the stream.");
+            }
+
+            // Configure Listener channel layout BEFORE creating Listener so
+            // HeadphoneVirtualizer / channel buffers initialize cleanly at 48 kHz.
+            ApplyStaticChannelLayout(_mode);
+
+            int sr = reader.SampleRate >= 44100 ? reader.SampleRate : DefaultSampleRate;
             var listener = new Listener(false)
             {
-                SampleRate = reader.SampleRate > 0 ? reader.SampleRate : DefaultSampleRate,
+                SampleRate = sr,
                 UpdateRate = UpdateRate,
-                MaximumSources = 16,
+                MaximumSources = 128,
+                Range = 1000f,
                 Volume = _dialnormGain,
                 LFEVolume = _lfeGain,
                 Normalizer = 0f,
@@ -249,7 +258,9 @@ internal sealed class DecoderSession : IDisposable
 
             ConfigureListener(listener, renderer);
 
-            int objCount = renderer.Objects?.Count ?? reader.ChannelCount;
+            int objCount = renderer.Objects.Count;
+            Console.Error.WriteLine(
+                $"[cavern-sidecar] opened stream: sr={_sampleRate}Hz, objects={objCount}, hasObjects={renderer.HasObjects}, len={_totalSamples}, renderCh={Listener.Channels.Length}, mode={_mode}");
             return (
                 _sampleRate,
                 2,
@@ -266,18 +277,13 @@ internal sealed class DecoderSession : IDisposable
         }
     }
 
-    private void ConfigureListener(Listener listener, Renderer renderer)
+    private static void ApplyStaticChannelLayout(RenderMode mode)
     {
-        listener.DetachAllSources();
-        listener.Volume = _dialnormGain;
-        listener.LFEVolume = _lfeGain;
-
-        switch (_mode)
+        switch (mode)
         {
             case RenderMode.Binaural:
                 Listener.ReplaceChannels(2);
                 Listener.HeadphoneVirtualizer = true;
-                _renderChannels = Listener.Channels.Length;
                 break;
 
             case RenderMode.Speaker:
@@ -285,17 +291,22 @@ internal sealed class DecoderSession : IDisposable
                 // Render into a 7.1.4 spatial bed (12 channels) and fold down
                 // with a gentle spatial stereo virtualizer matrix.
                 Listener.ReplaceChannels(12);
-                _renderChannels = Listener.Channels.Length;
                 break;
 
             case RenderMode.Stereo:
             default:
                 Listener.HeadphoneVirtualizer = false;
                 Listener.ReplaceChannels(2);
-                _renderChannels = Listener.Channels.Length;
                 break;
         }
+    }
 
+    private void ConfigureListener(Listener listener, Renderer renderer)
+    {
+        listener.DetachAllSources();
+        listener.Volume = _dialnormGain;
+        listener.LFEVolume = _lfeGain;
+        ApplyStaticChannelLayout(_mode);
         listener.AttachSources(renderer.Objects);
     }
 
@@ -356,7 +367,8 @@ internal sealed class DecoderSession : IDisposable
                 break;
             }
 
-            int channels = Math.Max(1, _renderChannels);
+            // Always read live Listener.Channels.Length so channel count can never desync.
+            int channels = Math.Max(1, Listener.Channels.Length);
             int renderedFrames = rendered.Length / channels;
             int toCopy = Math.Min(renderedFrames, maxFrames - framesWritten);
             if (toCopy <= 0)
@@ -366,7 +378,12 @@ internal sealed class DecoderSession : IDisposable
 
             if (channels == 2)
             {
-                Array.Copy(rendered, 0, _stereoScratch, framesWritten * 2, toCopy * 2);
+                int dstBase = framesWritten * 2;
+                int count = toCopy * 2;
+                for (int i = 0; i < count; i++)
+                {
+                    _stereoScratch[dstBase + i] = SanitizeSample(rendered[i]);
+                }
             }
             else
             {
@@ -384,8 +401,18 @@ internal sealed class DecoderSession : IDisposable
 
         int floatCount = framesWritten * 2;
         int byteCount = floatCount * sizeof(float);
-        MemoryMarshal.AsBytes(_stereoScratch.AsSpan(0, floatCount)).CopyTo(_pcmWireScratch);
-        return _pcmWireScratch.AsSpan(0, byteCount);
+        var wire = _pcmWireScratch.AsSpan(0, byteCount);
+        for (int i = 0; i < floatCount; i++)
+        {
+            BinaryPrimitives.WriteSingleLittleEndian(wire.Slice(i * 4, 4), _stereoScratch[i]);
+        }
+        return wire;
+    }
+
+    private static float SanitizeSample(float s)
+    {
+        if (!float.IsFinite(s)) return 0.0f;
+        return Math.Clamp(s, -1.0f, 1.0f);
     }
 
     private void EnsureScratchCapacity(int frames)
@@ -425,49 +452,49 @@ internal sealed class DecoderSession : IDisposable
         for (int i = 0; i < frames; i++)
         {
             int s = i * ch;
-            float l = src[s];
-            float r = ch > 1 ? src[s + 1] : l;
+            float l = SanitizeSample(src[s]);
+            float r = ch > 1 ? SanitizeSample(src[s + 1]) : l;
 
             if (ch >= 3)
             {
-                float c = src[s + 2] * centerGain;
+                float c = SanitizeSample(src[s + 2]) * centerGain;
                 l += c;
                 r += c;
             }
             if (ch >= 4)
             {
-                float lfe = src[s + 3] * lfeGain;
+                float lfe = SanitizeSample(src[s + 3]) * lfeGain;
                 l += lfe;
                 r += lfe;
             }
             if (ch >= 6)
             {
-                float rl = src[s + 4] * rearGain;
-                float rr = src[s + 5] * rearGain;
+                float rl = SanitizeSample(src[s + 4]) * rearGain;
+                float rr = SanitizeSample(src[s + 5]) * rearGain;
                 l += rl + rr * crossFeed;
                 r += rr + rl * crossFeed;
             }
             if (ch >= 8)
             {
-                float sl = src[s + 6] * sideGain;
-                float sr = src[s + 7] * sideGain;
+                float sl = SanitizeSample(src[s + 6]) * sideGain;
+                float sr = SanitizeSample(src[s + 7]) * sideGain;
                 l += sl + sr * crossFeed;
                 r += sr + sl * crossFeed;
             }
             if (ch >= 10)
             {
-                l += src[s + 8] * topFrontGain;
-                r += src[s + 9] * topFrontGain;
+                l += SanitizeSample(src[s + 8]) * topFrontGain;
+                r += SanitizeSample(src[s + 9]) * topFrontGain;
             }
             if (ch >= 12)
             {
-                l += src[s + 10] * topRearGain;
-                r += src[s + 11] * topRearGain;
+                l += SanitizeSample(src[s + 10]) * topRearGain;
+                r += SanitizeSample(src[s + 11]) * topRearGain;
             }
 
             int d = (dstFrameOffset + i) * 2;
-            dst[d] = l;
-            dst[d + 1] = r;
+            dst[d] = SanitizeSample(l);
+            dst[d + 1] = SanitizeSample(r);
         }
     }
 
@@ -496,14 +523,14 @@ internal sealed class DecoderSession : IDisposable
     }
 
     /// <summary>
-    /// Streams all top-level MP4 <c>mdat</c> box payloads (handling standard and
-    /// fragmented HLS MP4s without loading the entire file into RAM) into
-    /// <paramref name="dst"/> for raw E-AC-3 decoding.
+    /// Scans MP4 <c>mdat</c> box payloads and extracts ONLY validated E-AC-3
+    /// syncframes (<c>0x0B 0x77</c>, <c>bsid &gt; 10</c>) with verified frame lengths,
+    /// preventing non-audio or cover-art bytes inside <c>mdat</c> from corrupting
+    /// <see cref="EnhancedAC3Reader"/>.
     /// </summary>
-    private static void ExtractEc3FromMp4(Stream src, Stream dst)
+    private static void ExtractValidatedEc3FromMp4(Stream src, Stream dst)
     {
         byte[] boxHeader = new byte[16];
-        byte[] copyBuf = new byte[64 * 1024];
         long fileLen = src.Length;
 
         while (src.Position + 8 <= fileLen)
@@ -533,19 +560,77 @@ internal sealed class DecoderSession : IDisposable
             // 'mdat' = 0x6D646174
             if (type == 0x6D646174u)
             {
-                long remaining = boxSize - headerSize;
-                while (remaining > 0)
+                long payloadStart = boxStart + headerSize;
+                long payloadEnd = boxStart + boxSize;
+                ExtractEc3SyncFramesFromRange(src, payloadStart, payloadEnd, dst);
+            }
+
+            src.Position = boxStart + boxSize;
+        }
+    }
+
+    private static void ExtractEc3SyncFramesFromRange(Stream src, long start, long end, Stream dst)
+    {
+        const int maxFrameBytes = 8192;
+        byte[] frameBuf = new byte[maxFrameBytes];
+        byte[] probe = new byte[8];
+        long pos = start;
+
+        while (pos + 8 <= end)
+        {
+            src.Position = pos;
+            if (src.Read(probe, 0, 8) < 8) break;
+
+            if (probe[0] != 0x0B || probe[1] != 0x77)
+            {
+                pos++;
+                continue;
+            }
+
+            int bsid = (probe[5] >> 3) & 0x1F;
+            int frameBytes = 0;
+            if (bsid > 10 && bsid <= 16)
+            {
+                // E-AC-3 frame size: (frmsiz + 1) * 2 bytes
+                int frmsiz = ((probe[2] & 0x07) << 8) | probe[3];
+                frameBytes = (frmsiz + 1) * 2;
+            }
+
+            if (frameBytes < 8 || frameBytes > maxFrameBytes || pos + frameBytes > end)
+            {
+                pos++;
+                continue;
+            }
+
+            // Confirm next byte boundary is either another 0x0B 0x77 syncword or end of mdat
+            if (pos + frameBytes + 2 <= end)
+            {
+                src.Position = pos + frameBytes;
+                int b0 = src.ReadByte();
+                int b1 = src.ReadByte();
+                if (b0 != 0x0B || b1 != 0x77)
                 {
-                    int toRead = (int)Math.Min(copyBuf.Length, remaining);
-                    int got = src.Read(copyBuf, 0, toRead);
-                    if (got <= 0) break;
-                    dst.Write(copyBuf, 0, got);
-                    remaining -= got;
+                    pos++;
+                    continue;
                 }
+            }
+
+            src.Position = pos;
+            int totalRead = 0;
+            while (totalRead < frameBytes)
+            {
+                int r = src.Read(frameBuf, totalRead, frameBytes - totalRead);
+                if (r <= 0) break;
+                totalRead += r;
+            }
+            if (totalRead == frameBytes)
+            {
+                dst.Write(frameBuf, 0, frameBytes);
+                pos += frameBytes;
             }
             else
             {
-                src.Position = boxStart + boxSize;
+                break;
             }
         }
     }
@@ -572,13 +657,18 @@ internal static class Program
 
     public static int Main(string[] args)
     {
+        // Capture the raw binary stdout pipe FIRST, then redirect ALL Console.Out
+        // writes (including any Cavern / Cavern.Format diagnostics) to Console.Error
+        // so not a single non-protocol byte can ever corrupt binary PCM frames.
+        using var output = Console.OpenStandardOutput();
+        Console.SetOut(Console.Error);
+
         if (args.Length > 0 && args[0] == "--self-test")
         {
             return RunSelfTest();
         }
 
         using var input = Console.OpenStandardInput();
-        using var output = Console.OpenStandardOutput();
         using var session = new DecoderSession();
 
         byte[] header = new byte[5];
@@ -732,17 +822,65 @@ internal static class Program
     {
         try
         {
-            Listener.ReplaceChannels(2);
-            Listener.HeadphoneVirtualizer = true;
-            var listener = new Listener(false)
+            const int sr = 48000;
+            const int updateRate = 1024;
+            float[] sine = new float[updateRate * 2];
+            for (int i = 0; i < sine.Length; i++)
             {
-                SampleRate = 48000,
-                UpdateRate = 256,
-                MaximumSources = 16,
-            };
-            float[] rendered = listener.Render();
+                sine[i] = MathF.Sin(2.0f * MathF.PI * 1000.0f * i / sr) * 0.5f;
+            }
+            var clip = new Clip(sine, 1, sr);
+
+            foreach (bool virtualizer in new[] { false, true })
+            {
+                Listener.ReplaceChannels(2);
+                Listener.HeadphoneVirtualizer = virtualizer;
+                var listener = new Listener(false)
+                {
+                    SampleRate = sr,
+                    UpdateRate = updateRate,
+                    MaximumSources = 128,
+                    Range = 1000f,
+                    Normalizer = 0f,
+                };
+                var src = new Source
+                {
+                    Clip = clip,
+                    Position = new System.Numerics.Vector3(0, 0, 1),
+                    Volume = 1.0f,
+                };
+                listener.AttachSource(src);
+                float[] rendered = listener.Render();
+                listener.DetachAllSources();
+
+                if (rendered is null || rendered.Length != updateRate * Listener.Channels.Length)
+                {
+                    Console.Error.WriteLine(
+                        $"[cavern-sidecar] self-test FAILED (virtualizer={virtualizer}): unexpected length {rendered?.Length ?? 0}");
+                    return 1;
+                }
+
+                float peak = 0f;
+                foreach (float sample in rendered)
+                {
+                    if (!float.IsFinite(sample))
+                    {
+                        Console.Error.WriteLine(
+                            $"[cavern-sidecar] self-test FAILED (virtualizer={virtualizer}): non-finite sample");
+                        return 1;
+                    }
+                    peak = MathF.Max(peak, MathF.Abs(sample));
+                }
+                if (peak < 0.01f || peak > 4.0f)
+                {
+                    Console.Error.WriteLine(
+                        $"[cavern-sidecar] self-test FAILED (virtualizer={virtualizer}): abnormal peak={peak}");
+                    return 1;
+                }
+            }
+
             Console.Error.WriteLine(
-                $"[cavern-sidecar] self-test OK: Cavern {Listener.Version}, rendered {rendered.Length} float samples.");
+                $"[cavern-sidecar] self-test OK: Cavern {Listener.Version}, verified finite bounded stereo & binaural PCM.");
             return 0;
         }
         catch (Exception ex)

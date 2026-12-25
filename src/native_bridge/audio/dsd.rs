@@ -4,6 +4,19 @@ use std::io::{self, Read, Seek, SeekFrom};
 /// DSF file header size (28-byte DSD chunk + 52-byte fmt chunk + 12-byte data chunk header).
 pub(crate) const DSF_HEADER_BYTES: usize = 92;
 
+/// DSD idle/silence byte (alternating 1/0 pattern = 0.0 DC).
+const DSD_SILENCE_BYTE: u8 = 0x69;
+
+/// Stage-2 FIR length (odd, linear-phase symmetric) at 352.8 kHz -> 88.2 kHz (4x decimation).
+/// With Kaiser beta = 11.0 (~110 dB stopband) and fc = 26.0 kHz:
+/// - Passband is flat 0..20 kHz
+/// - Ultrasonic stopband reaches >110 dB attenuation by ~33 kHz (well below 44.1 kHz Nyquist).
+const STAGE2_TAPS: usize = 191;
+const STAGE2_DECIM: usize = 4;
+
+/// Maximum channels decoded simultaneously for multichannel SACD downmix.
+const MAX_SACD_CHANNELS: usize = 6;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DsdContainer {
     Dsf,
@@ -22,7 +35,7 @@ pub(crate) enum DsdOutputMode {
 #[derive(Clone, Debug)]
 pub(crate) struct DsdInfo {
     pub(crate) container: DsdContainer,
-    pub(crate) sample_rate_hz: u32, // 2_822_400 (DSD64) .. 11_289_600 (DSD256)
+    pub(crate) sample_rate_hz: u32, // 2_822_400 (DSD64) .. 22_579_200 (DSD512)
     pub(crate) channels: u16,
     pub(crate) total_dsd_samples: u64,
     pub(crate) data_offset: u64,
@@ -50,12 +63,13 @@ impl DsdInfo {
     }
 
     /// Required PCM carrier rate for DoP (DSD over PCM): DSD64 -> 176.4 kHz, DSD128 -> 352.8 kHz.
+    #[allow(dead_code)]
     pub(crate) fn dop_carrier_rate(&self) -> u32 {
         self.sample_rate_hz / 16
     }
 
     /// Recommended decimated PCM rate (always an integer multiple of 44.1 kHz
-    /// so decimation is an exact power-of-2 ratio: 32x, 64x, or 128x).
+    /// so decimation is an exact power-of-2 ratio: 32x, 64x, 128x, or 256x).
     pub(crate) fn default_pcm_rate(&self) -> u32 {
         // 88.2 kHz preserves ultrasonic smoothness while keeping CPU minimal on
         // 8 GB Apple Silicon & older x64 Windows machines.
@@ -230,39 +244,248 @@ pub(crate) fn read_dsf_id3v2_tail(
     }
 }
 
-/// Byte-lookup table for fast 1-bit DSD to signed float sum (8 DSD bits -> sum in [-8, +8]).
-/// Using a 256-entry precomputed LUT + 4-stage cascaded boxcar/CIC + half-band
-/// low-pass filter keeps DSD256-to-PCM CPU usage under ~2% on Apple Silicon and
-/// older x64 CPUs with zero heap allocations per block.
-fn build_byte_sum_lut() -> [f32; 256] {
-    let mut lut = [0.0f32; 256];
-    for (byte, slot) in lut.iter_mut().enumerate() {
-        let ones = (byte as u8).count_ones() as i32;
-        let zeros = 8 - ones;
-        *slot = (ones - zeros) as f32 * 0.125; // normalized to [-1.0, +1.0]
+/// Zero-order modified Bessel function of the first kind $I_0(x)$ for Kaiser windowing.
+fn bessel_i0(x: f64) -> f64 {
+    let mut sum = 1.0;
+    let mut term = 1.0;
+    let half_x = 0.5 * x;
+    for k in 1..=32 {
+        term *= (half_x / k as f64).powi(2);
+        sum += term;
+        if term < sum * 1e-15 {
+            break;
+        }
     }
-    lut
+    sum
 }
 
-/// Real-time 1-bit DSD64..DSD256 decoder producing either:
-/// - Clean low-pass decimated 32-bit float stereo PCM, OR
-/// - Bit-exact DoP (DSD over PCM) stereo frames for external USB DACs.
+/// Designs a normalized linear-phase Kaiser-windowed sinc low-pass FIR filter.
+fn design_kaiser_sinc_lpf(num_taps: usize, sample_rate: f64, cutoff_hz: f64, beta: f64) -> Vec<f64> {
+    let mut taps = vec![0.0f64; num_taps];
+    let fc = (cutoff_hz / sample_rate).clamp(0.001, 0.49);
+    let m = (num_taps - 1) as f64;
+    let half_m = m * 0.5;
+    let inv_i0_beta = 1.0 / bessel_i0(beta);
+    let mut sum = 0.0;
+
+    for (i, slot) in taps.iter_mut().enumerate() {
+        let n = i as f64 - half_m;
+        let sinc = if n.abs() < 1e-12 {
+            2.0 * fc
+        } else {
+            let x = 2.0 * std::f64::consts::PI * fc * n;
+            x.sin() / (std::f64::consts::PI * n)
+        };
+        let norm = (2.0 * i as f64 / m) - 1.0;
+        let rad = (1.0 - norm * norm).max(0.0).sqrt();
+        let win = bessel_i0(beta * rad) * inv_i0_beta;
+        let val = sinc * win;
+        *slot = val;
+        sum += val;
+    }
+
+    if sum.abs() > 1e-12 {
+        for slot in &mut taps {
+            *slot /= sum;
+        }
+    }
+    taps
+}
+
+/// Precomputed byte-LUT FIR for Stage 1 (full 1-bit DSD rate -> 352.8 kHz).
+/// Each byte slot `k` maps any 8-bit DSD byte (respecting `lsb_first` for DSF
+/// or MSB-first for DFF) directly to the exact dot product with the 8 FIR taps
+/// `h[8*k .. 8*k+8]`.
+struct Stage1ByteFir {
+    tables: Vec<[f32; 256]>,
+    bytes_per_sample: usize,
+    hist: Vec<Vec<u8>>,
+    hist_pos: usize,
+}
+
+impl Stage1ByteFir {
+    fn new(dsd_rate: u32, intermediate_rate: u32, lsb_first: bool, channels: usize) -> Self {
+        let ratio_bits = (dsd_rate / intermediate_rate.max(88_200)).max(8);
+        let bytes_per_sample = (ratio_bits / 8).max(1) as usize;
+        // 12 * bytes_per_sample bytes = 96 taps for DSD64, 192 for DSD128,
+        // 384 for DSD256, 768 for DSD512 -> >110 dB stopband rejection above 290 kHz.
+        let tap_bytes = (12 * bytes_per_sample).max(12);
+        let num_taps = tap_bytes * 8;
+        let cutoff_hz = (intermediate_rate as f64 * 0.17).clamp(45_000.0, 65_000.0);
+        let taps = design_kaiser_sinc_lpf(num_taps, dsd_rate as f64, cutoff_hz, 11.0);
+
+        let mut tables = vec![[0.0f32; 256]; tap_bytes];
+        for (byte_idx, table) in tables.iter_mut().enumerate() {
+            let base = byte_idx * 8;
+            for (byte_val, slot) in table.iter_mut().enumerate() {
+                let mut acc = 0.0f64;
+                for bit in 0..8 {
+                    let is_one = if lsb_first {
+                        ((byte_val >> bit) & 1) != 0
+                    } else {
+                        ((byte_val >> (7 - bit)) & 1) != 0
+                    };
+                    let sample = if is_one { 1.0 } else { -1.0 };
+                    acc += sample * taps[base + bit];
+                }
+                *slot = acc as f32;
+            }
+        }
+
+        let active_ch = channels.clamp(1, MAX_SACD_CHANNELS);
+        Self {
+            tables,
+            bytes_per_sample,
+            hist: vec![vec![DSD_SILENCE_BYTE; tap_bytes]; active_ch],
+            hist_pos: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        for ch_hist in &mut self.hist {
+            ch_hist.fill(DSD_SILENCE_BYTE);
+        }
+        self.hist_pos = 0;
+    }
+
+    #[inline(always)]
+    fn push_and_decimate(&mut self, channel_bytes: &[u8]) -> (f32, f32) {
+        let len = self.tables.len();
+        let active_ch = self.hist.len();
+        let stride = self.bytes_per_sample;
+
+        for b in 0..stride {
+            let write_idx = self.hist_pos;
+            for ch in 0..active_ch {
+                self.hist[ch][write_idx] = channel_bytes[ch * stride + b];
+            }
+            self.hist_pos = if write_idx + 1 == len { 0 } else { write_idx + 1 };
+        }
+
+        // `self.hist_pos` now points to the oldest byte in the ring buffer.
+        let oldest = self.hist_pos;
+        if active_ch == 1 {
+            let v = self.convolve_channel(0, oldest);
+            return (v, v);
+        }
+        if active_ch == 2 {
+            let l = self.convolve_channel(0, oldest);
+            let r = self.convolve_channel(1, oldest);
+            return (l, r);
+        }
+
+        // Multichannel SACD (3.0, 5.0, 5.1, 6ch) ITU-R downmix to stereo
+        let fl = self.convolve_channel(0, oldest);
+        let fr = self.convolve_channel(1, oldest);
+        let c = self.convolve_channel(2, oldest) * 0.7071;
+        let (ls, rs, lfe, norm) = if active_ch >= 6 {
+            let lfe_s = self.convolve_channel(3, oldest) * 0.25;
+            let ls_s = self.convolve_channel(4, oldest) * 0.5;
+            let rs_s = self.convolve_channel(5, oldest) * 0.5;
+            (ls_s, rs_s, lfe_s, 0.6)
+        } else if active_ch == 5 {
+            let ls_s = self.convolve_channel(3, oldest) * 0.5;
+            let rs_s = self.convolve_channel(4, oldest) * 0.5;
+            (ls_s, rs_s, 0.0, 0.65)
+        } else {
+            (0.0, 0.0, 0.0, 0.75)
+        };
+        ((fl + c + ls + lfe) * norm, (fr + c + rs + lfe) * norm)
+    }
+
+    #[inline(always)]
+    fn convolve_channel(&self, ch: usize, oldest: usize) -> f32 {
+        let len = self.tables.len();
+        let hist = &self.hist[ch];
+        let mut acc = 0.0f32;
+        let first_part = len - oldest;
+        for k in 0..first_part {
+            acc += self.tables[k][hist[oldest + k] as usize];
+        }
+        for k in 0..oldest {
+            acc += self.tables[first_part + k][hist[k] as usize];
+        }
+        acc
+    }
+}
+
+/// Stage-2 steep Kaiser-windowed sinc FIR decimator (352.8 kHz -> 88.2 kHz, 4x).
+struct Stage2StereoFir {
+    taps: [f32; STAGE2_TAPS],
+    hist_l: [f32; STAGE2_TAPS],
+    hist_r: [f32; STAGE2_TAPS],
+    pos: usize,
+}
+
+impl Stage2StereoFir {
+    fn new(intermediate_rate: u32, output_rate: u32) -> Self {
+        let cutoff_hz = (output_rate as f64 * 0.295).clamp(22_000.0, 26_500.0);
+        let taps_f64 = design_kaiser_sinc_lpf(STAGE2_TAPS, intermediate_rate as f64, cutoff_hz, 11.0);
+        let mut taps = [0.0f32; STAGE2_TAPS];
+        for (dst, &src) in taps.iter_mut().zip(taps_f64.iter()) {
+            *dst = src as f32;
+        }
+        Self {
+            taps,
+            hist_l: [0.0; STAGE2_TAPS],
+            hist_r: [0.0; STAGE2_TAPS],
+            pos: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.hist_l.fill(0.0);
+        self.hist_r.fill(0.0);
+        self.pos = 0;
+    }
+
+    #[inline(always)]
+    fn push(&mut self, l: f32, r: f32) {
+        self.hist_l[self.pos] = l;
+        self.hist_r[self.pos] = r;
+        self.pos += 1;
+        if self.pos == STAGE2_TAPS {
+            self.pos = 0;
+        }
+    }
+
+    #[inline(always)]
+    fn compute(&self) -> (f32, f32) {
+        let oldest = self.pos;
+        let first_part = STAGE2_TAPS - oldest;
+        let mut acc_l = 0.0f32;
+        let mut acc_r = 0.0f32;
+        for k in 0..first_part {
+            let h = self.taps[k];
+            let idx = oldest + k;
+            acc_l += h * self.hist_l[idx];
+            acc_r += h * self.hist_r[idx];
+        }
+        for k in 0..oldest {
+            let h = self.taps[first_part + k];
+            acc_l += h * self.hist_l[k];
+            acc_r += h * self.hist_r[k];
+        }
+        (acc_l, acc_r)
+    }
+}
+
+/// Real-time 1-bit DSD64..DSD512 decoder producing either:
+/// - Clean multi-stage Kaiser-sinc FIR decimated 32-bit float stereo PCM (>110 dB ultrasonic rejection), OR
+/// - Bit-exact DoP (DSD over PCM) stereo frames for explicitly capable external USB DACs.
 pub(crate) struct DsdDecoder {
     stream: AudioStream,
     info: DsdInfo,
     mode: DsdOutputMode,
     decimation_bytes: usize, // DSD bytes per output PCM frame (4 for DSD64->88.2k, 16 for DSD256->88.2k)
-    byte_lut: [f32; 256],
+    stage1: Stage1ByteFir,
+    stage2: Stage2StereoFir,
+    stage1_scratch: Vec<u8>,
     dsf_block_buf: Vec<u8>,
     dsf_block_pos: usize,
     dsf_block_valid: usize,
     dsd_samples_read: u64,
     dop_marker_toggle: bool,
-    // 2-pole Butterworth ultrasonic low-pass state (removes DSD >30 kHz noise shaping)
-    lp_l: [f32; 4],
-    lp_r: [f32; 4],
-    lp_b: [f32; 3],
-    lp_a: [f32; 2],
 }
 
 impl DsdDecoder {
@@ -273,41 +496,45 @@ impl DsdDecoder {
     ) -> io::Result<Self> {
         stream.seek(SeekFrom::Start(info.data_offset))?;
 
+        let target_rate = match mode {
+            DsdOutputMode::Pcm { target_rate } => target_rate.max(44_100),
+            DsdOutputMode::DoP { carrier_rate } => carrier_rate.max(44_100),
+        };
+        let intermediate_rate = target_rate.saturating_mul(STAGE2_DECIM as u32);
+        let stage1 = Stage1ByteFir::new(
+            info.sample_rate_hz,
+            intermediate_rate,
+            info.lsb_first,
+            info.channels as usize,
+        );
+        let stage2 = Stage2StereoFir::new(intermediate_rate, target_rate);
+
         let decimation_bytes = match mode {
-            DsdOutputMode::Pcm { target_rate } => {
-                let ratio_bits = (info.sample_rate_hz / target_rate.max(44_100)).max(8);
-                (ratio_bits / 8).max(1) as usize
-            }
+            DsdOutputMode::Pcm { .. } => stage1.bytes_per_sample * STAGE2_DECIM,
             DsdOutputMode::DoP { .. } => 2, // 16 DSD bits = 2 bytes per DoP frame
         };
-
-        let out_rate = match mode {
-            DsdOutputMode::Pcm { target_rate } => target_rate as f64,
-            DsdOutputMode::DoP { carrier_rate } => carrier_rate as f64,
-        };
-        let (lp_b, lp_a) = design_ultrasonic_lpf(out_rate, 28_000.0);
 
         let dsf_buf_size = if info.container == DsdContainer::Dsf {
             info.block_size_per_channel * info.channels as usize
         } else {
             4096 * info.channels as usize
         };
+        let active_ch = (info.channels as usize).clamp(1, MAX_SACD_CHANNELS);
+        let stage1_scratch = vec![DSD_SILENCE_BYTE; active_ch * stage1.bytes_per_sample];
 
         Ok(Self {
             stream,
             info,
             mode,
             decimation_bytes,
-            byte_lut: build_byte_sum_lut(),
+            stage1,
+            stage2,
+            stage1_scratch,
             dsf_block_buf: vec![0u8; dsf_buf_size],
             dsf_block_pos: 0,
             dsf_block_valid: 0,
             dsd_samples_read: 0,
             dop_marker_toggle: false,
-            lp_l: [0.0; 4],
-            lp_r: [0.0; 4],
-            lp_b,
-            lp_a,
         })
     }
 
@@ -354,8 +581,8 @@ impl DsdDecoder {
         self.dsf_block_pos = 0;
         self.dsf_block_valid = 0;
         self.dsd_samples_read = (clamped_offset / self.info.channels as u64) * 8;
-        self.lp_l = [0.0; 4];
-        self.lp_r = [0.0; 4];
+        self.stage1.reset();
+        self.stage2.reset();
         Ok(())
     }
 
@@ -366,7 +593,12 @@ impl DsdDecoder {
         let mut written = 0;
 
         while written < max_frames {
-            if self.dsd_samples_read >= self.info.total_dsd_samples {
+            let remaining_bits = self
+                .info
+                .total_dsd_samples
+                .saturating_sub(self.dsd_samples_read);
+            let remaining_bytes = (remaining_bits / 8) as usize;
+            if remaining_bytes < self.decimation_bytes {
                 break;
             }
             if self.dsf_block_pos >= self.dsf_block_valid {
@@ -375,7 +607,8 @@ impl DsdDecoder {
                 }
             }
 
-            let avail_per_ch = self.dsf_block_valid - self.dsf_block_pos;
+            // Strictly clamp available bytes so trailing DSF block padding is never decoded.
+            let avail_per_ch = (self.dsf_block_valid - self.dsf_block_pos).min(remaining_bytes);
             if avail_per_ch < self.decimation_bytes {
                 // Advance to next block
                 self.dsf_block_pos = self.dsf_block_valid;
@@ -384,31 +617,32 @@ impl DsdDecoder {
 
             let frames_from_block = (avail_per_ch / self.decimation_bytes).min(max_frames - written);
             let ch = self.info.channels as usize;
+            let active_ch = ch.clamp(1, MAX_SACD_CHANNELS);
             let blk = self.info.block_size_per_channel;
 
             match self.mode {
                 DsdOutputMode::Pcm { .. } => {
-                    let inv = 1.0 / self.decimation_bytes as f32;
+                    let s1_stride = self.stage1.bytes_per_sample;
                     for _ in 0..frames_from_block {
-                        let mut acc_l = 0.0f32;
-                        let mut acc_r = 0.0f32;
-                        for k in 0..self.decimation_bytes {
-                            let idx = self.dsf_block_pos + k;
-                            let (sl, sr) = self.read_lr_pcm_sample(idx, ch, blk);
-                            acc_l += sl;
-                            acc_r += sr;
+                        for _ in 0..STAGE2_DECIM {
+                            for c in 0..active_ch {
+                                for b in 0..s1_stride {
+                                    let idx = self.dsf_block_pos + b;
+                                    self.stage1_scratch[c * s1_stride + b] =
+                                        self.channel_byte(idx, c, ch, blk);
+                                }
+                            }
+                            self.dsf_block_pos += s1_stride;
+                            let (s1_l, s1_r) = self.stage1.push_and_decimate(&self.stage1_scratch);
+                            self.stage2.push(s1_l, s1_r);
                         }
-                        self.dsf_block_pos += self.decimation_bytes;
                         self.dsd_samples_read += (self.decimation_bytes * 8) as u64;
 
-                        // Gentle +6 dB DSD standard gain normalization (DSD 0 dB = -6 dBFS PCM)
-                        let raw_l = acc_l * inv * 1.414;
-                        let raw_r = acc_r * inv * 1.414;
-
-                        let filt_l = apply_biquad(&mut self.lp_l, raw_l, &self.lp_b, &self.lp_a);
-                        let filt_r = apply_biquad(&mut self.lp_r, raw_r, &self.lp_b, &self.lp_a);
-                        out_stereo[written * 2] = filt_l.clamp(-1.0, 1.0);
-                        out_stereo[written * 2 + 1] = filt_r.clamp(-1.0, 1.0);
+                        let (filt_l, filt_r) = self.stage2.compute();
+                        // Standard +3 dB..+6 dB SACD gain alignment (DSD 0 dB = -6 dBFS PCM).
+                        // Using 1.4142 (+3 dB) preserves headroom while matching PCM loudness.
+                        out_stereo[written * 2] = (filt_l * 1.41421356).clamp(-1.0, 1.0);
+                        out_stereo[written * 2 + 1] = (filt_r * 1.41421356).clamp(-1.0, 1.0);
                         written += 1;
                     }
                 }
@@ -450,34 +684,6 @@ impl DsdDecoder {
             DsdContainer::Dsf => self.dsf_block_buf[channel * blk + idx],
             DsdContainer::Dff => self.dsf_block_buf[idx * ch + channel],
         }
-    }
-
-    #[inline(always)]
-    fn read_lr_pcm_sample(&self, idx: usize, ch: usize, blk: usize) -> (f32, f32) {
-        if ch <= 2 {
-            let (bl, br) = self.read_lr_bytes(idx, ch, blk);
-            return (self.byte_lut[bl as usize], self.byte_lut[br as usize]);
-        }
-
-        // Multichannel SACD (3.0, 5.0, 5.1, 6ch+) ITU-R downmix to stereo
-        let fl = self.byte_lut[self.channel_byte(idx, 0, ch, blk) as usize];
-        let fr = self.byte_lut[self.channel_byte(idx, 1, ch, blk) as usize];
-        let c = self.byte_lut[self.channel_byte(idx, 2, ch, blk) as usize] * 0.7071;
-
-        let (ls, rs, lfe, norm) = if ch >= 6 {
-            let lfe_s = self.byte_lut[self.channel_byte(idx, 3, ch, blk) as usize] * 0.25;
-            let ls_s = self.byte_lut[self.channel_byte(idx, 4, ch, blk) as usize] * 0.5;
-            let rs_s = self.byte_lut[self.channel_byte(idx, 5, ch, blk) as usize] * 0.5;
-            (ls_s, rs_s, lfe_s, 0.6)
-        } else if ch == 5 {
-            let ls_s = self.byte_lut[self.channel_byte(idx, 3, ch, blk) as usize] * 0.5;
-            let rs_s = self.byte_lut[self.channel_byte(idx, 4, ch, blk) as usize] * 0.5;
-            (ls_s, rs_s, 0.0, 0.65)
-        } else {
-            (0.0, 0.0, 0.0, 0.75)
-        };
-
-        ((fl + c + ls + lfe) * norm, (fr + c + rs + lfe) * norm)
     }
 
     #[inline(always)]
@@ -541,29 +747,6 @@ fn pack_dop_24(marker: u8, dsd_hi: u8, dsd_lo: u8) -> f32 {
     signed as f32 / 8_388_608.0
 }
 
-fn design_ultrasonic_lpf(sample_rate: f64, cutoff_hz: f64) -> ([f32; 3], [f32; 2]) {
-    let fc = cutoff_hz.min(sample_rate * 0.42);
-    let w0 = 2.0 * std::f64::consts::PI * fc / sample_rate;
-    let cos_w0 = w0.cos();
-    let sin_w0 = w0.sin();
-    let alpha = sin_w0 / std::f64::consts::SQRT_2; // Butterworth Q = 0.7071
-    let a0 = 1.0 + alpha;
-    let b0 = (1.0 - cos_w0) * 0.5 / a0;
-    let b1 = (1.0 - cos_w0) / a0;
-    let b2 = b0;
-    let a1 = (-2.0 * cos_w0) / a0;
-    let a2 = (1.0 - alpha) / a0;
-    ([b0 as f32, b1 as f32, b2 as f32], [a1 as f32, a2 as f32])
-}
-
-#[inline(always)]
-fn apply_biquad(st: &mut [f32; 4], x: f32, b: &[f32; 3], a: &[f32; 2]) -> f32 {
-    let y = b[0] * x + st[0];
-    st[0] = b[1] * x - a[0] * y + st[1];
-    st[1] = b[2] * x - a[1] * y;
-    y
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -609,6 +792,104 @@ mod tests {
         out
     }
 
+    /// Generates a real 2nd-order sigma-delta modulated 1-bit LSB-first stereo `.dsf`
+    /// containing a pure sine wave at `freq_hz`.
+    fn make_sigma_delta_sine_dsf(
+        sample_rate: u32,
+        freq_hz: f64,
+        amplitude: f64,
+        num_blocks: usize,
+    ) -> Vec<u8> {
+        let channels = 2u32;
+        let block_size = 4096usize;
+        let total_bytes_per_ch = block_size * num_blocks;
+        let total_samples_per_ch = (total_bytes_per_ch as u64) * 8;
+        let data_bytes = (total_bytes_per_ch * channels as usize) as u64;
+        let total_size = DSF_HEADER_BYTES as u64 + data_bytes;
+
+        let mut out = Vec::with_capacity(total_size as usize);
+        out.extend_from_slice(b"DSD ");
+        out.extend_from_slice(&28u64.to_le_bytes());
+        out.extend_from_slice(&total_size.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&52u64.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes()); // LSB-first
+        out.extend_from_slice(&total_samples_per_ch.to_le_bytes());
+        out.extend_from_slice(&(block_size as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(12 + data_bytes).to_le_bytes());
+
+        // 2nd-order sigma-delta modulator state per channel
+        let mut int1 = [0.0f64; 2];
+        let mut int2 = [0.0f64; 2];
+        let mut sample_idx = 0u64;
+        let omega = 2.0 * std::f64::consts::PI * freq_hz / sample_rate as f64;
+
+        for _ in 0..num_blocks {
+            let mut ch0 = vec![0u8; block_size];
+            let mut ch1 = vec![0u8; block_size];
+            for byte_i in 0..block_size {
+                let mut b0 = 0u8;
+                let mut b1 = 0u8;
+                for bit in 0..8 {
+                    let x = (omega * sample_idx as f64).sin() * amplitude;
+                    sample_idx += 1;
+
+                    for c in 0..2 {
+                        let y = if int2[c] >= 0.0 { 1.0 } else { -1.0 };
+                        int1[c] += x - y;
+                        int2[c] += int1[c] - y;
+                        if y > 0.0 {
+                            if c == 0 {
+                                b0 |= 1 << bit; // LSB-first
+                            } else {
+                                b1 |= 1 << bit;
+                            }
+                        }
+                    }
+                }
+                ch0[byte_i] = b0;
+                ch1[byte_i] = b1;
+            }
+            out.extend_from_slice(&ch0);
+            out.extend_from_slice(&ch1);
+        }
+
+        out
+    }
+
+    fn measure_sine_snr_db(samples_mono: &[f32], sample_rate: f64, freq_hz: f64) -> f64 {
+        let n = samples_mono.len() as f64;
+        let omega = 2.0 * std::f64::consts::PI * freq_hz / sample_rate;
+        let mut re = 0.0f64;
+        let mut im = 0.0f64;
+        for (i, &s) in samples_mono.iter().enumerate() {
+            let angle = omega * i as f64;
+            re += s as f64 * angle.cos();
+            im += s as f64 * angle.sin();
+        }
+        let a = 2.0 * re / n;
+        let b = 2.0 * im / n;
+
+        let mut sig_pow = 0.0f64;
+        let mut noise_pow = 0.0f64;
+        for (i, &s) in samples_mono.iter().enumerate() {
+            let angle = omega * i as f64;
+            let fitted = a * angle.cos() + b * angle.sin();
+            let err = s as f64 - fitted;
+            sig_pow += fitted * fitted;
+            noise_pow += err * err;
+        }
+        10.0 * (sig_pow / noise_pow.max(1e-18)).log10()
+    }
+
     #[test]
     fn parses_dsf_header_and_metadata_pointer_zero_waste() {
         let dsf = make_synthetic_dsf(11_289_600, 4096);
@@ -617,6 +898,56 @@ mod tests {
         assert_eq!(info.channels, 2);
         assert_eq!(info.sample_rate_hz, 11_289_600);
         assert_eq!(info.metadata_pointer, (DSF_HEADER_BYTES + 8192) as u64);
+    }
+
+    #[test]
+    fn decimates_dsd64_and_dsd256_sigma_delta_sine_with_high_snr() {
+        for (label, dsd_rate, blocks) in [
+            ("dsd64", 2_822_400u32, 6usize),
+            ("dsd256", 11_289_600u32, 24usize),
+        ] {
+            let path = std::env::temp_dir().join(format!("void_test_snr_{label}.dsf"));
+            let dsf = make_sigma_delta_sine_dsf(dsd_rate, 1000.0, 0.45, blocks);
+            std::fs::write(&path, dsf).unwrap();
+
+            let spec = StreamSpec {
+                source: path.to_string_lossy().into_owned(),
+                headers: HashMap::new(),
+                cache_limit_bytes: 4 * 1024 * 1024,
+            };
+            let mut stream = AudioStream::open(&spec, None).unwrap();
+            let info = probe_dsd(&mut stream).unwrap().unwrap();
+            let mut dec = DsdDecoder::new(
+                stream,
+                info,
+                DsdOutputMode::Pcm {
+                    target_rate: 88_200,
+                },
+            )
+            .unwrap();
+
+            let mut stereo = Vec::new();
+            let mut chunk = vec![0.0f32; 2048];
+            loop {
+                let n = dec.decode_frames(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                stereo.extend_from_slice(&chunk[..n * 2]);
+            }
+
+            let left: Vec<f32> = stereo.iter().step_by(2).copied().collect();
+            // Skip initial FIR warm-up transient (~256 samples)
+            assert!(left.len() > 2048, "{label}: too few decoded samples");
+            let steady = &left[256..left.len() - 64];
+            let snr = measure_sine_snr_db(steady, 88_200.0, 1000.0);
+            assert!(
+                snr > 65.0,
+                "{label}: expected clean 1 kHz sine with SNR > 65 dB, got {snr:.1} dB"
+            );
+
+            let _ = std::fs::remove_file(&path);
+        }
     }
 
     #[test]

@@ -47,8 +47,8 @@ pub(crate) struct TrackMetadata {
     pub(crate) duration_sec: Option<f64>,
     pub(crate) lyrics: Option<String>,
     pub(crate) lyrics_synced: bool,
+    pub(crate) cover_data_url: Option<String>,
     pub(crate) cover_thumb_data_url: Option<String>,
-    pub(crate) cover_large_path: Option<String>,
 }
 
 /// Filters out macOS / Windows junk files and playlists when scanning music folders.
@@ -316,11 +316,11 @@ fn apply_symphonia_revision(rev: &symphonia::core::meta::MetadataRevision, meta:
         }
     }
 
-    if meta.cover_thumb_data_url.is_none() {
+    if meta.cover_data_url.is_none() {
         if let Some(visual) = rev.visuals().first() {
-            if let Some((thumb_url, large_path)) = cache_downscaled_cover(&visual.data) {
+            if let Some((cover_url, thumb_url)) = build_cover_data_urls(&visual.data) {
+                meta.cover_data_url = Some(cover_url);
                 meta.cover_thumb_data_url = Some(thumb_url);
-                meta.cover_large_path = Some(large_path);
             }
         }
     }
@@ -346,12 +346,17 @@ pub(crate) fn parse_id3v2_into(bytes: &[u8], meta: &mut TrackMetadata) {
         } else {
             u32::from_be_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize
         };
+        let flags1 = bytes[pos + 9];
         pos += 10;
         if frame_size == 0 || pos + frame_size > end {
             break;
         }
-        let body = &bytes[pos..pos + frame_size];
+        let mut body = &bytes[pos..pos + frame_size];
         pos += frame_size;
+        // ID3v2.4 Data Length Indicator flag (bit 0) prepends a 4-byte syncsafe length.
+        if version == 4 && (flags1 & 0x01) != 0 && body.len() > 4 {
+            body = &body[4..];
+        }
 
         match frame_id {
             b"TIT2" if meta.title.is_none() => meta.title = decode_id3_text(body),
@@ -363,11 +368,11 @@ pub(crate) fn parse_id3v2_into(bytes: &[u8], meta: &mut TrackMetadata) {
                     meta.lyrics = Some(text);
                 }
             }
-            b"APIC" if meta.cover_thumb_data_url.is_none() => {
+            b"APIC" if meta.cover_data_url.is_none() => {
                 if let Some(img_bytes) = extract_id3_apic(body) {
-                    if let Some((thumb_url, large_path)) = cache_downscaled_cover(img_bytes) {
+                    if let Some((cover_url, thumb_url)) = build_cover_data_urls(img_bytes) {
+                        meta.cover_data_url = Some(cover_url);
                         meta.cover_thumb_data_url = Some(thumb_url);
-                        meta.cover_large_path = Some(large_path);
                     }
                 }
             }
@@ -480,22 +485,32 @@ fn looks_like_synced_lrc(lyrics: &str) -> bool {
     })
 }
 
-/// Downscales embedded cover art to 320×320 (inline thumbnail data URL) and
-/// 800×800 (Now Playing cached JPEG on disk) so the WebView never holds 6.6 MiB
-/// 4K bitmaps in RAM.
-fn cache_downscaled_cover(raw_bytes: &[u8]) -> Option<(String, String)> {
+/// Downscales embedded cover art to WebView-safe `data:image/jpeg;base64,...` URLs:
+/// - `coverDataUrl`: up to 640×640 JPEG (fast IPC, never a blocked `file://` URL)
+/// - `coverThumbDataUrl`: up to 320×320 JPEG thumbnail
+/// Falls back to direct base64 encoding when raw bytes are already a compact image (<= 1.5 MiB).
+fn build_cover_data_urls(raw_bytes: &[u8]) -> Option<(String, String)> {
+    if raw_bytes.is_empty() {
+        return None;
+    }
     let hash = fnv1a_64(raw_bytes);
     let cache_dir = cover_cache_dir();
     let _ = fs::create_dir_all(&cache_dir);
     let thumb_path = cache_dir.join(format!("{hash:016x}_320.jpg"));
-    let large_path = cache_dir.join(format!("{hash:016x}_800.jpg"));
+    let large_path = cache_dir.join(format!("{hash:016x}_640.jpg"));
 
-    let thumb_bytes = if thumb_path.is_file() && large_path.is_file() {
-        fs::read(&thumb_path).ok()?
-    } else {
-        let img = image::load_from_memory(raw_bytes).ok()?;
-        let large = if img.width() > 800 || img.height() > 800 {
-            img.resize(800, 800, FilterType::Triangle)
+    if thumb_path.is_file() && large_path.is_file() {
+        if let (Ok(large_bytes), Ok(thumb_bytes)) = (fs::read(&large_path), fs::read(&thumb_path)) {
+            return Some((
+                format!("data:image/jpeg;base64,{}", encode_base64(&large_bytes)),
+                format!("data:image/jpeg;base64,{}", encode_base64(&thumb_bytes)),
+            ));
+        }
+    }
+
+    if let Ok(img) = image::load_from_memory(raw_bytes) {
+        let large = if img.width() > 640 || img.height() > 640 {
+            img.resize(640, 640, FilterType::Triangle)
         } else {
             img.clone()
         };
@@ -506,26 +521,44 @@ fn cache_downscaled_cover(raw_bytes: &[u8]) -> Option<(String, String)> {
         };
 
         let mut large_buf = Cursor::new(Vec::new());
-        large
+        let mut thumb_buf = Cursor::new(Vec::new());
+        if large
             .to_rgb8()
             .write_to(&mut large_buf, image::ImageFormat::Jpeg)
-            .ok()?;
-        let _ = fs::write(&large_path, large_buf.get_ref());
+            .is_ok()
+            && thumb
+                .to_rgb8()
+                .write_to(&mut thumb_buf, image::ImageFormat::Jpeg)
+                .is_ok()
+        {
+            let _ = fs::write(&large_path, large_buf.get_ref());
+            let _ = fs::write(&thumb_path, thumb_buf.get_ref());
+            return Some((
+                format!("data:image/jpeg;base64,{}", encode_base64(large_buf.get_ref())),
+                format!("data:image/jpeg;base64,{}", encode_base64(thumb_buf.get_ref())),
+            ));
+        }
+    }
 
-        let mut thumb_buf = Cursor::new(Vec::new());
-        thumb
-            .to_rgb8()
-            .write_to(&mut thumb_buf, image::ImageFormat::Jpeg)
-            .ok()?;
-        let _ = fs::write(&thumb_path, thumb_buf.get_ref());
-        thumb_buf.into_inner()
-    };
+    // Safe fallback for compact embedded covers if image decoding fails
+    if raw_bytes.len() <= 1_500_000 {
+        let mime = detect_image_mime(raw_bytes)?;
+        let url = format!("data:{mime};base64,{}", encode_base64(raw_bytes));
+        return Some((url.clone(), url));
+    }
+    None
+}
 
-    let b64 = encode_base64(&thumb_bytes);
-    Some((
-        format!("data:image/jpeg;base64,{b64}"),
-        large_path.to_string_lossy().into_owned(),
-    ))
+fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        Some("image/jpeg")
+    } else if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        Some("image/png")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
 }
 
 fn cover_cache_dir() -> PathBuf {
@@ -711,6 +744,51 @@ mod tests {
         assert_eq!(meta3.lyrics.as_deref(), Some("Embedded lyrics"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extracts_apic_cover_art_as_data_url() {
+        // Generate a tiny valid 4x4 RGB JPEG in memory via the image crate
+        let img = image::RgbImage::from_pixel(4, 4, image::Rgb([220, 40, 80]));
+        let mut jpeg_bytes = Cursor::new(Vec::new());
+        img.write_to(&mut jpeg_bytes, image::ImageFormat::Jpeg)
+            .unwrap();
+        let jpeg_data = jpeg_bytes.into_inner();
+
+        // Build an ID3v2.4 APIC frame: [encoding=0][mime="image/jpeg\0"][pic_type=3][desc="\0"][jpeg]
+        let mut apic = Vec::new();
+        apic.push(0u8);
+        apic.extend_from_slice(b"image/jpeg\0");
+        apic.push(3u8);
+        apic.push(0u8);
+        apic.extend_from_slice(&jpeg_data);
+
+        let mut frames = Vec::new();
+        frames.extend_from_slice(b"APIC");
+        frames.extend_from_slice(&encode_syncsafe(apic.len() as u32));
+        frames.extend_from_slice(&[0, 0]);
+        frames.extend_from_slice(&apic);
+
+        let mut tag = Vec::new();
+        tag.extend_from_slice(b"ID3\x04\x00\x00");
+        tag.extend_from_slice(&encode_syncsafe(frames.len() as u32));
+        tag.extend_from_slice(&frames);
+
+        let mut meta = TrackMetadata::default();
+        parse_id3v2_into(&tag, &mut meta);
+
+        let cover = meta
+            .cover_data_url
+            .as_deref()
+            .expect("coverDataUrl should be populated");
+        let thumb = meta
+            .cover_thumb_data_url
+            .as_deref()
+            .expect("coverThumbDataUrl should be populated");
+        assert!(cover.starts_with("data:image/jpeg;base64,"));
+        assert!(thumb.starts_with("data:image/jpeg;base64,"));
+        assert!(!cover.starts_with("file://"));
+        assert!(!thumb.starts_with("file://"));
     }
 
     fn encode_syncsafe(v: u32) -> [u8; 4] {

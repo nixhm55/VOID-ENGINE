@@ -93,9 +93,16 @@ pub(crate) fn handle(
                     }
                 }
             }
+            let track_id = args
+                .get("trackId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
             let start_sec = args
                 .get("startSec")
                 .or_else(|| args.get("positionSec"))
+                .or_else(|| args.get("position"))
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0)
                 .max(0.0);
@@ -104,6 +111,7 @@ pub(crate) fn handle(
                 .send(EngineCommand::Play {
                     origin: origin.to_string(),
                     source,
+                    track_id,
                     headers,
                     start_sec,
                     proxy: proxy.clone(),

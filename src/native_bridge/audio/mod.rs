@@ -26,8 +26,8 @@ use std::{
 };
 use tao::event_loop::EventLoopProxy;
 
-/// Throttled telemetry cadence: max 4 Hz (every 250 ms) while playing, 0 Hz when paused.
-const TELEMETRY_INTERVAL: Duration = Duration::from_millis(250);
+/// Throttled telemetry cadence: ~6.7 Hz (every 150 ms) while playing, 0 Hz when paused.
+const TELEMETRY_INTERVAL: Duration = Duration::from_millis(150);
 const DECODE_CHUNK_FRAMES: usize = 2048;
 
 #[derive(Clone, Debug, Serialize)]
@@ -35,7 +35,10 @@ const DECODE_CHUNK_FRAMES: usize = 2048;
 pub(crate) struct EngineSnapshot {
     pub(crate) state: &'static str,
     pub(crate) source: Option<String>,
+    pub(crate) track_id: Option<String>,
+    pub(crate) position: f64,
     pub(crate) position_sec: f64,
+    pub(crate) duration: Option<f64>,
     pub(crate) duration_sec: Option<f64>,
     pub(crate) buffered_bytes: u64,
     pub(crate) total_bytes: u64,
@@ -60,7 +63,10 @@ impl Default for EngineSnapshot {
         Self {
             state: "idle",
             source: None,
+            track_id: None,
+            position: 0.0,
             position_sec: 0.0,
+            duration: None,
             duration_sec: None,
             buffered_bytes: 0,
             total_bytes: 0,
@@ -86,6 +92,7 @@ pub(crate) enum EngineCommand {
     Play {
         origin: String,
         source: String,
+        track_id: Option<String>,
         headers: HashMap<String, String>,
         start_sec: f64,
         proxy: EventLoopProxy<UserEvent>,
@@ -174,6 +181,8 @@ impl AudioEngine {
 struct WorkerState {
     decoder: Option<ActiveDecoder>,
     track_info: Option<DecodedTrackInfo>,
+    source: Option<String>,
+    track_id: Option<String>,
     output: Option<AudioOutput>,
     dsp: DspChain,
     metrics: Arc<BufferMetrics>,
@@ -188,10 +197,27 @@ struct WorkerState {
     decode_buf: Vec<f32>,
 }
 
+fn current_position_sec(st: &WorkerState) -> f64 {
+    let decoded = st.decoder.as_ref().map(|d| d.position_sec()).unwrap_or(0.0);
+    let buffered = st
+        .output
+        .as_ref()
+        .map(|o| o.occupied_frames() as f64 / o.sample_rate.max(1) as f64)
+        .unwrap_or(0.0);
+    let pos = (decoded - buffered).max(0.0);
+    if let Some(dur) = st.track_info.as_ref().and_then(|i| i.duration_sec) {
+        pos.min(dur)
+    } else {
+        pos
+    }
+}
+
 fn run_worker(rx: Receiver<EngineCommand>, snapshot: Arc<Mutex<EngineSnapshot>>) {
     let mut st = WorkerState {
         decoder: None,
         track_info: None,
+        source: None,
+        track_id: None,
         output: None,
         dsp: DspChain::new(48_000),
         metrics: Arc::new(BufferMetrics::default()),
@@ -207,8 +233,9 @@ fn run_worker(rx: Receiver<EngineCommand>, snapshot: Arc<Mutex<EngineSnapshot>>)
     };
 
     loop {
-        // When paused/idle, block on the command channel -> 0% CPU usage.
-        let cmd_opt = if st.playing && st.decoder.is_some() && !st.eof_reached {
+        // Stay awake while actively playing (including while draining the tail after EOF).
+        // When paused or idle, block on the command channel -> 0% CPU usage.
+        let cmd_opt = if st.playing && st.decoder.is_some() {
             match rx.try_recv() {
                 Ok(cmd) => Some(cmd),
                 Err(mpsc::TryRecvError::Empty) => None,
@@ -229,10 +256,11 @@ fn run_worker(rx: Receiver<EngineCommand>, snapshot: Arc<Mutex<EngineSnapshot>>)
         }
 
         // Decode / DSP plane: keep the lock-free SPSC ring buffer comfortably fed.
-        let need_decode = st
-            .output
-            .as_ref()
-            .is_some_and(|out| out.vacant_floats() >= DECODE_CHUNK_FRAMES * 2);
+        let need_decode = !st.eof_reached
+            && st
+                .output
+                .as_ref()
+                .is_some_and(|out| out.vacant_floats() >= DECODE_CHUNK_FRAMES * 2);
 
         if need_decode {
             if let Some(dec) = st.decoder.as_mut() {
@@ -249,7 +277,15 @@ fn run_worker(rx: Receiver<EngineCommand>, snapshot: Arc<Mutex<EngineSnapshot>>)
                                 let pushed = out.push_stereo(&st.decode_buf[offset..floats]);
                                 offset += pushed;
                                 if offset < floats {
-                                    std::thread::sleep(Duration::from_millis(5));
+                                    // Poll commands while waiting for ringbuf space so
+                                    // Pause/Seek/Stop respond immediately without waiting.
+                                    if let Ok(cmd) = rx.try_recv() {
+                                        if !handle_command(cmd, &mut st, &snapshot) {
+                                            return;
+                                        }
+                                        break;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(4));
                                 }
                             }
                         }
@@ -259,8 +295,13 @@ fn run_worker(rx: Receiver<EngineCommand>, snapshot: Arc<Mutex<EngineSnapshot>>)
                         if let Some(out) = &st.output {
                             out.set_playing(false);
                         }
-                        emit_event(&st, "error", serde_json::json!({ "message": err.to_string() }));
                         sync_snapshot(&st, &snapshot, "error");
+                        emit_state_change(&st, "error");
+                        emit_event(
+                            &st,
+                            "error",
+                            serde_json::json!({ "message": err.to_string() }),
+                        );
                     }
                 }
             }
@@ -276,43 +317,27 @@ fn run_worker(rx: Receiver<EngineCommand>, snapshot: Arc<Mutex<EngineSnapshot>>)
                     dec.stop_if_atmos();
                 }
                 sync_snapshot(&st, &snapshot, "ended");
-                emit_event(&st, "trackEnd", serde_json::json!({}));
+                emit_state_change(&st, "ended");
+                emit_event(
+                    &st,
+                    "trackEnd",
+                    serde_json::json!({
+                        "trackId": st.track_id.as_deref().or(st.source.as_deref()),
+                        "source": st.source.as_deref(),
+                    }),
+                );
             } else {
-                std::thread::sleep(Duration::from_millis(15));
+                std::thread::sleep(Duration::from_millis(12));
             }
         } else {
             // Ring buffer is healthy; sleep briefly so CPU stays near 0%.
-            std::thread::sleep(Duration::from_millis(12));
+            std::thread::sleep(Duration::from_millis(10));
         }
 
-        // Throttled 4 Hz telemetry push (ONLY while actively playing).
+        // Throttled ~6.7 Hz telemetry push (ONLY while actively playing).
         if st.playing && st.last_telemetry.elapsed() >= TELEMETRY_INTERVAL {
             st.last_telemetry = Instant::now();
-            let pos = st.decoder.as_ref().map(|d| d.position_sec()).unwrap_or(0.0);
-            let dur = st.track_info.as_ref().and_then(|i| i.duration_sec);
-            let buf_b = st.metrics.buffered_bytes.load(Ordering::Relaxed);
-            let tot_b = st.metrics.total_bytes.load(Ordering::Relaxed);
-            let played_f = st
-                .output
-                .as_ref()
-                .map(|o| o.played_frames.load(Ordering::Relaxed))
-                .unwrap_or(0);
-            if let Ok(mut snap) = snapshot.lock() {
-                snap.position_sec = pos;
-                snap.buffered_bytes = buf_b;
-                snap.total_bytes = tot_b;
-                snap.played_frames = played_f;
-            }
-            emit_event(
-                &st,
-                "progress",
-                serde_json::json!({
-                    "positionSec": pos,
-                    "durationSec": dur,
-                    "bufferedBytes": buf_b,
-                    "totalBytes": tot_b,
-                }),
-            );
+            emit_progress(&st, &snapshot, "playing");
         }
     }
 
@@ -332,6 +357,7 @@ fn handle_command(
         EngineCommand::Play {
             origin,
             source,
+            track_id,
             headers,
             start_sec,
             proxy,
@@ -339,10 +365,15 @@ fn handle_command(
             if let Some(prev) = st.decoder.take() {
                 prev.stop_if_atmos();
             }
+            if let Some(out) = &st.output {
+                out.set_playing(false);
+            }
             st.playing = false;
             st.eof_reached = false;
             st.origin = Some(origin);
             st.proxy = Some(proxy);
+            st.source = Some(source.clone());
+            st.track_id = track_id.or_else(|| Some(source.clone()));
             st.metrics = Arc::new(BufferMetrics::default());
 
             let supported_rates = AudioOutput::supported_rates(st.selected_device.as_deref());
@@ -377,7 +408,9 @@ fn handle_command(
                             out.set_playing(true);
 
                             if let Ok(mut snap) = snapshot.lock() {
-                                snap.source = Some(source);
+                                snap.source = st.source.clone();
+                                snap.track_id = st.track_id.clone();
+                                snap.duration = info.duration_sec;
                                 snap.duration_sec = info.duration_sec;
                                 snap.codec_badge = Some(info.codec_badge.clone());
                                 snap.sample_rate = Some(info.sample_rate);
@@ -389,6 +422,7 @@ fn handle_command(
                                 snap.is_atmos = info.is_atmos;
                                 snap.atmos_object_count = info.atmos_object_count;
                                 snap.played_frames = 0;
+                                snap.position = start_sec;
                                 snap.position_sec = start_sec;
                             }
 
@@ -398,17 +432,20 @@ fn handle_command(
                             st.playing = true;
                             st.last_telemetry = Instant::now();
                             sync_snapshot(st, snapshot, "playing");
-                            emit_event(st, "stateChange", serde_json::json!({ "state": "playing" }));
+                            emit_state_change(st, "playing");
+                            emit_progress(st, snapshot, "playing");
                         }
                         Err(err) => {
                             dec.stop_if_atmos();
                             sync_snapshot(st, snapshot, "error");
+                            emit_state_change(st, "error");
                             emit_event(st, "error", serde_json::json!({ "message": err }));
                         }
                     }
                 }
                 Err(err) => {
                     sync_snapshot(st, snapshot, "error");
+                    emit_state_change(st, "error");
                     emit_event(
                         st,
                         "error",
@@ -423,17 +460,20 @@ fn handle_command(
                 out.set_playing(false);
             }
             sync_snapshot(st, snapshot, "paused");
-            emit_event(st, "stateChange", serde_json::json!({ "state": "paused" }));
+            emit_state_change(st, "paused");
+            emit_progress(st, snapshot, "paused");
         }
         EngineCommand::Resume => {
             if st.decoder.is_some() && !st.eof_reached {
                 st.dsp.trigger_fade_in();
                 st.playing = true;
+                st.last_telemetry = Instant::now();
                 if let Some(out) = &st.output {
                     out.set_playing(true);
                 }
                 sync_snapshot(st, snapshot, "playing");
-                emit_event(st, "stateChange", serde_json::json!({ "state": "playing" }));
+                emit_state_change(st, "playing");
+                emit_progress(st, snapshot, "playing");
             }
         }
         EngineCommand::Stop => {
@@ -447,17 +487,27 @@ fn handle_command(
             }
             st.output = None;
             st.track_info = None;
+            st.source = None;
+            st.track_id = None;
             sync_snapshot(st, snapshot, "idle");
-            emit_event(st, "stateChange", serde_json::json!({ "state": "idle" }));
+            emit_state_change(st, "idle");
         }
         EngineCommand::Seek(sec) => {
             if let Some(dec) = st.decoder.as_mut() {
                 if dec.seek_sec(sec).is_ok() {
+                    if let Some(out) = &st.output {
+                        out.request_flush();
+                    }
                     st.eof_reached = false;
                     st.dsp.trigger_fade_in();
+                    st.last_telemetry = Instant::now();
+                    let state_label = if st.playing { "playing" } else { "paused" };
+                    let pos = dec.position_sec();
                     if let Ok(mut snap) = snapshot.lock() {
-                        snap.position_sec = dec.position_sec();
+                        snap.position = pos;
+                        snap.position_sec = pos;
                     }
+                    emit_progress_at(st, snapshot, state_label, pos);
                 }
             }
         }
@@ -518,13 +568,89 @@ fn handle_command(
     true
 }
 
-fn sync_snapshot(st: &WorkerState, snapshot: &Arc<Mutex<EngineSnapshot>>, state_label: &'static str) {
+fn sync_snapshot(
+    st: &WorkerState,
+    snapshot: &Arc<Mutex<EngineSnapshot>>,
+    state_label: &'static str,
+) {
+    let pos = current_position_sec(st);
+    let dur = st.track_info.as_ref().and_then(|i| i.duration_sec);
     if let Ok(mut snap) = snapshot.lock() {
         snap.state = state_label;
-        snap.position_sec = st.decoder.as_ref().map(|d| d.position_sec()).unwrap_or(0.0);
+        snap.position = pos;
+        snap.position_sec = pos;
+        snap.duration = dur;
+        snap.duration_sec = dur;
         snap.buffered_bytes = st.metrics.buffered_bytes.load(Ordering::Relaxed);
         snap.total_bytes = st.metrics.total_bytes.load(Ordering::Relaxed);
     }
+}
+
+fn emit_state_change(st: &WorkerState, state_label: &'static str) {
+    let pos = current_position_sec(st);
+    let dur = st.track_info.as_ref().and_then(|i| i.duration_sec);
+    emit_event(
+        st,
+        "stateChange",
+        serde_json::json!({
+            "state": state_label,
+            "position": pos,
+            "positionSec": pos,
+            "duration": dur,
+            "durationSec": dur,
+            "trackId": st.track_id.as_deref(),
+            "source": st.source.as_deref(),
+        }),
+    );
+}
+
+fn emit_progress(
+    st: &WorkerState,
+    snapshot: &Arc<Mutex<EngineSnapshot>>,
+    state_label: &'static str,
+) {
+    let pos = current_position_sec(st);
+    emit_progress_at(st, snapshot, state_label, pos);
+}
+
+fn emit_progress_at(
+    st: &WorkerState,
+    snapshot: &Arc<Mutex<EngineSnapshot>>,
+    state_label: &'static str,
+    pos: f64,
+) {
+    let dur = st.track_info.as_ref().and_then(|i| i.duration_sec);
+    let buf_b = st.metrics.buffered_bytes.load(Ordering::Relaxed);
+    let tot_b = st.metrics.total_bytes.load(Ordering::Relaxed);
+    let played_f = st
+        .output
+        .as_ref()
+        .map(|o| o.played_frames.load(Ordering::Relaxed))
+        .unwrap_or(0);
+    if let Ok(mut snap) = snapshot.lock() {
+        snap.position = pos;
+        snap.position_sec = pos;
+        snap.duration = dur;
+        snap.duration_sec = dur;
+        snap.buffered_bytes = buf_b;
+        snap.total_bytes = tot_b;
+        snap.played_frames = played_f;
+    }
+    emit_event(
+        st,
+        "progress",
+        serde_json::json!({
+            "position": pos,
+            "duration": dur,
+            "state": state_label,
+            "trackId": st.track_id.as_deref(),
+            "positionSec": pos,
+            "durationSec": dur,
+            "source": st.source.as_deref(),
+            "bufferedBytes": buf_b,
+            "totalBytes": tot_b,
+        }),
+    );
 }
 
 fn emit_event(st: &WorkerState, event_name: &str, detail: serde_json::Value) {

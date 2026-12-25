@@ -30,11 +30,12 @@ pub(crate) struct OutputDeviceInfo {
 /// The `cpal` callback thread ONLY reads from the pre-allocated lock-free SPSC
 /// ring buffer (`HeapCons<f32>`) and atomic flags—zero locks, zero allocations.
 pub(crate) struct AudioOutput {
-    _stream: Stream,
+    stream: Stream,
     pub(crate) sample_rate: u32,
     pub(crate) device_name: String,
     pub(crate) producer: HeapProd<f32>,
     pub(crate) playing: Arc<AtomicBool>,
+    pub(crate) flush_requested: Arc<AtomicBool>,
     pub(crate) played_frames: Arc<AtomicU64>,
 }
 
@@ -94,6 +95,7 @@ impl AudioOutput {
         let (producer, consumer) = rb.split();
 
         let playing = Arc::new(AtomicBool::new(false));
+        let flush_requested = Arc::new(AtomicBool::new(false));
         let played_frames = Arc::new(AtomicU64::new(0));
 
         let stream = build_cpal_stream(
@@ -103,6 +105,7 @@ impl AudioOutput {
             out_channels,
             consumer,
             Arc::clone(&playing),
+            Arc::clone(&flush_requested),
             Arc::clone(&played_frames),
         )?;
         stream
@@ -110,11 +113,12 @@ impl AudioOutput {
             .map_err(|e| format!("Failed to start audio output stream: {e}"))?;
 
         Ok(Self {
-            _stream: stream,
+            stream,
             sample_rate: actual_rate,
             device_name,
             producer,
             playing,
+            flush_requested,
             played_frames,
         })
     }
@@ -133,8 +137,18 @@ impl AudioOutput {
         self.producer.occupied_len() / 2
     }
 
+    /// Signals the audio callback to discard any queued pre-seek samples on the next tick.
+    pub(crate) fn request_flush(&self) {
+        self.flush_requested.store(true, Ordering::Release);
+    }
+
     pub(crate) fn set_playing(&self, is_playing: bool) {
         self.playing.store(is_playing, Ordering::Release);
+        if is_playing {
+            let _ = self.stream.play();
+        } else {
+            let _ = self.stream.pause();
+        }
     }
 }
 
@@ -149,7 +163,9 @@ fn select_device(host: &cpal::Host, device_id: Option<&str>) -> Option<Device> {
 }
 
 fn supported_rates_for_device(device: &Device) -> Vec<u32> {
-    const STANDARD_RATES: &[u32] = &[44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000];
+    const STANDARD_RATES: &[u32] = &[
+        44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000,
+    ];
     let Ok(configs) = device.supported_output_configs() else {
         return vec![44_100, 48_000];
     };
@@ -213,6 +229,7 @@ fn choose_stream_config(
     Ok((default.into(), fmt))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_cpal_stream(
     device: &Device,
     config: &StreamConfig,
@@ -220,6 +237,7 @@ fn build_cpal_stream(
     out_channels: usize,
     mut consumer: HeapCons<f32>,
     playing: Arc<AtomicBool>,
+    flush_requested: Arc<AtomicBool>,
     played_frames: Arc<AtomicU64>,
 ) -> Result<Stream, String> {
     let err_fn = |err| {
@@ -231,7 +249,14 @@ fn build_cpal_stream(
             .build_output_stream(
                 config,
                 move |data: &mut [f32], _| {
-                    fill_callback_f32(data, out_channels, &mut consumer, &playing, &played_frames);
+                    fill_callback_f32(
+                        data,
+                        out_channels,
+                        &mut consumer,
+                        &playing,
+                        &flush_requested,
+                        &played_frames,
+                    );
                 },
                 err_fn,
                 None,
@@ -241,7 +266,14 @@ fn build_cpal_stream(
             .build_output_stream(
                 config,
                 move |data: &mut [i16], _| {
-                    fill_callback_i16(data, out_channels, &mut consumer, &playing, &played_frames);
+                    fill_callback_i16(
+                        data,
+                        out_channels,
+                        &mut consumer,
+                        &playing,
+                        &flush_requested,
+                        &played_frames,
+                    );
                 },
                 err_fn,
                 None,
@@ -251,7 +283,14 @@ fn build_cpal_stream(
             .build_output_stream(
                 config,
                 move |data: &mut [i32], _| {
-                    fill_callback_i32(data, out_channels, &mut consumer, &playing, &played_frames);
+                    fill_callback_i32(
+                        data,
+                        out_channels,
+                        &mut consumer,
+                        &playing,
+                        &flush_requested,
+                        &played_frames,
+                    );
                 },
                 err_fn,
                 None,
@@ -268,8 +307,12 @@ fn fill_callback_f32(
     out_channels: usize,
     consumer: &mut HeapCons<f32>,
     playing: &AtomicBool,
+    flush_requested: &AtomicBool,
     played_frames: &AtomicU64,
 ) {
+    if flush_requested.swap(false, Ordering::AcqRel) {
+        consumer.clear();
+    }
     if !playing.load(Ordering::Acquire) {
         data.fill(0.0);
         return;
@@ -306,8 +349,12 @@ fn fill_callback_i16(
     out_channels: usize,
     consumer: &mut HeapCons<f32>,
     playing: &AtomicBool,
+    flush_requested: &AtomicBool,
     played_frames: &AtomicU64,
 ) {
+    if flush_requested.swap(false, Ordering::AcqRel) {
+        consumer.clear();
+    }
     if !playing.load(Ordering::Acquire) {
         data.fill(0);
         return;
@@ -334,8 +381,12 @@ fn fill_callback_i32(
     out_channels: usize,
     consumer: &mut HeapCons<f32>,
     playing: &AtomicBool,
+    flush_requested: &AtomicBool,
     played_frames: &AtomicU64,
 ) {
+    if flush_requested.swap(false, Ordering::AcqRel) {
+        consumer.clear();
+    }
     if !playing.load(Ordering::Acquire) {
         data.fill(0);
         return;
@@ -367,9 +418,10 @@ mod tests {
         prod.push_slice(&[0.25, -0.25, 0.5, -0.5]);
 
         let playing = AtomicBool::new(true);
+        let flush = AtomicBool::new(false);
         let played = AtomicU64::new(0);
         let mut out = [99.0f32; 8];
-        fill_callback_f32(&mut out, 2, &mut cons, &playing, &played);
+        fill_callback_f32(&mut out, 2, &mut cons, &playing, &flush, &played);
         assert_eq!(out, [0.25, -0.25, 0.5, -0.5, 0.0, 0.0, 0.0, 0.0]);
         assert_eq!(played.load(Ordering::Relaxed), 2);
     }
