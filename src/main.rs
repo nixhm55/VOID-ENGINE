@@ -112,6 +112,12 @@ struct Args {
 
     #[arg(
         long,
+        help = "Enable Dolby Atmos decoder sidecar (Cavern, requires Max profile)"
+    )]
+    dolby_atmos: bool,
+
+    #[arg(
+        long,
         value_name = "PATH",
         conflicts_with_all = ["url", "url_flag"],
         help = "Load a local file or assets directory"
@@ -143,6 +149,9 @@ struct VoidConfig {
     #[allow(dead_code)]
     #[serde(default)]
     new_window: bool,
+    #[allow(dead_code)]
+    #[serde(default)]
+    dolby_atmos: bool,
 }
 
 fn non_empty(opt: Option<String>) -> Option<String> {
@@ -258,6 +267,9 @@ pub extern "C" fn init_void_android() {
 
 #[allow(clippy::too_many_lines)]
 fn start_app(config: VoidConfig) -> wry::Result<()> {
+    #[cfg(all(feature = "audio", not(target_os = "android")))]
+    native_bridge::configure_audio(config.dolby_atmos);
+
     let title = non_empty(config.title).unwrap_or_else(|| "VOID".to_string());
 
     let mut event_loop_builder = EventLoopBuilder::<native_bridge::UserEvent>::with_user_event();
@@ -680,6 +692,10 @@ fn initialize_config() -> io::Result<()> {
     )?);
     config.fullscreen = prompt_bool("Start fullscreen", config.fullscreen)?;
     config.hide_title_bar = prompt_bool("Hide title bar (macOS)", config.hide_title_bar)?;
+    config.dolby_atmos = prompt_bool(
+        "Enable Dolby Atmos (Cavern sidecar, Max profile only)",
+        config.dolby_atmos,
+    )?;
 
     let json = serde_json::to_string_pretty(&config)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
@@ -774,6 +790,9 @@ fn main() -> wry::Result<()> {
         }
         if args.hide_title_bar {
             config.hide_title_bar = true;
+        }
+        if args.dolby_atmos {
+            config.dolby_atmos = true;
         }
         if let Some(assets) = args.assets {
             config.assets = Some(assets);

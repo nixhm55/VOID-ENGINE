@@ -2,7 +2,7 @@ use super::{
     audio::{
         dsp::EqBandSpec,
         metadata,
-        sidecar::AtmosRenderMode,
+        sidecar::{AtmosRenderMode, CavernSupervisor},
         AudioEngine, EngineCommand,
     },
     UserEvent,
@@ -15,6 +15,14 @@ static ALLOWED_HOST: OnceLock<Option<String>> = OnceLock::new();
 
 pub(crate) fn set_allowed_host(host: Option<String>) {
     let _ = ALLOWED_HOST.set(host.map(|h| h.to_ascii_lowercase()));
+}
+
+pub(crate) fn set_dolby_atmos_enabled(enabled: bool) {
+    CavernSupervisor::set_enabled(enabled);
+}
+
+pub(crate) fn is_atmos_supported() -> bool {
+    CavernSupervisor::is_supported()
 }
 
 pub(crate) fn shutdown() {
@@ -191,6 +199,12 @@ pub(crate) fn handle(
             Ok(json!({ "ok": true }))
         }
         "audio.setAtmosMode" => {
+            if !is_atmos_supported() {
+                return Err((
+                    "Dolby Atmos is not enabled in this build (void.json dolby_atmos is false).".to_string(),
+                    "NotSupportedError",
+                ));
+            }
             let mode_str = args
                 .get("mode")
                 .and_then(Value::as_str)

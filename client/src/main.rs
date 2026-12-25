@@ -21,6 +21,7 @@ struct Arguments {
     target_url: String,
     app_name: Option<String>,
     icon_url: Option<String>,
+    dolby_atmos: bool,
 }
 
 enum ParseResult {
@@ -33,11 +34,12 @@ enum ParseResult {
 fn usage() -> &'static str {
     "VOID Cloud Builder\n\n\
      Usage: void login\n\
-            void <URL> [--name <NAME>] [--icon-url <URL>]\n\n\
+            void <URL> [--name <NAME>] [--icon-url <URL>] [--dolby-atmos]\n\n\
      Options:\n\
        login               Sign in to GitHub and save credentials securely\n\
        --name <NAME>       Name shown for the generated app\n\
        --icon-url <URL>    Optional PNG/ICO icon URL\n\
+       --dolby-atmos       For Music Apps: include Dolby Atmos decoder (Cavern, Max profile)\n\
        -h, --help          Show this help\n\
        -V, --version       Show the client version\n\n\
      Environment:\n\
@@ -57,6 +59,7 @@ fn parse_args() -> Result<ParseResult, String> {
     let mut target_url = None;
     let mut app_name = None;
     let mut icon_url = None;
+    let mut dolby_atmos = false;
 
     while let Some(arg) = args.next() {
         if arg == "-h" || arg == "--help" {
@@ -64,6 +67,10 @@ fn parse_args() -> Result<ParseResult, String> {
         }
         if arg == "-V" || arg == "--version" {
             return Ok(ParseResult::Version);
+        }
+        if arg == "--dolby-atmos" {
+            dolby_atmos = true;
+            continue;
         }
 
         if let Some(value) = arg.strip_prefix("--name=") {
@@ -130,6 +137,7 @@ fn parse_args() -> Result<ParseResult, String> {
         target_url: parsed.to_string(),
         app_name,
         icon_url,
+        dolby_atmos,
     }))
 }
 
@@ -484,6 +492,9 @@ async fn dispatch(arguments: Arguments) -> Result<(), String> {
     });
     if !icon_url.is_empty() {
         payload["icon_url"] = json!(icon_url);
+    }
+    if arguments.dolby_atmos {
+        payload["dolby_atmos"] = json!(true);
     }
     let response = client
         .post(BUILD_PROXY_ENDPOINT)

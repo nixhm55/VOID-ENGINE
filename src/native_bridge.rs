@@ -53,6 +53,11 @@ fn take_audio_worker_slot() -> Option<AudioWorkerSlot> {
 }
 
 #[cfg(all(feature = "audio", not(target_os = "android")))]
+pub(crate) fn configure_audio(dolby_atmos: bool) {
+    audio_bridge::set_dolby_atmos_enabled(dolby_atmos);
+}
+
+#[cfg(all(feature = "audio", not(target_os = "android")))]
 pub(crate) fn shutdown_audio() {
     audio_bridge::shutdown();
 }
@@ -298,8 +303,15 @@ pub(crate) fn configure(
     #[cfg(not(all(feature = "filesystem", not(target_os = "android"))))]
     let builder = builder;
     #[cfg(all(feature = "audio", not(target_os = "android")))]
-    let builder =
-        builder.with_initialization_script(include_str!("native_bridge/audio-shim.js"));
+    let builder = {
+        let atmos_supported = audio_bridge::is_atmos_supported();
+        builder
+            .with_initialization_script(format!(
+                "window.__voidAtmosSupported = {};",
+                if atmos_supported { "true" } else { "false" }
+            ))
+            .with_initialization_script(include_str!("native_bridge/audio-shim.js"))
+    };
     #[cfg(not(all(feature = "audio", not(target_os = "android"))))]
     let builder = builder;
 

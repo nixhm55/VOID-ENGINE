@@ -87,6 +87,11 @@ on:
         type: boolean
         required: false
         default: false
+      dolby_atmos:
+        description: For Music Apps — Include Dolby Atmos decoder (Cavern sidecar, requires Max profile)
+        type: boolean
+        required: false
+        default: false
       macos_format:
         description: macOS packages to build
         type: choice
@@ -116,8 +121,19 @@ permissions:
   contents: read
 
 jobs:
+  validate-inputs:
+    name: Validate build options
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Validate Dolby Atmos profile requirement
+        if: ${{ inputs.dolby_atmos && inputs.engine_profile != 'Void Engine Max — Full features' }}
+        run: |
+          echo "::error::Dolby Atmos requires the 'max' engine profile. Please select 'max' or uncheck the Dolby Atmos option."
+          exit 1
+
   build-macos-dmg:
     name: macOS dmg
+    needs: validate-inputs
     if: ${{ inputs.build_macos && (inputs.macos_format == 'dmg' || inputs.macos_format == 'both') }}
     runs-on: macos-15
     steps:
@@ -145,6 +161,7 @@ jobs:
           APP_FULLSCREEN: ${{ inputs.fullscreen }}
           APP_NEW_WINDOW: ${{ inputs.new_window }}
           APP_HIDE_TITLE_BAR: ${{ inputs.hide_title_bar }}
+          APP_DOLBY_ATMOS: ${{ inputs.engine_profile == 'Void Engine Max — Full features' && inputs.dolby_atmos }}
           GH_TOKEN: ${{ github.token }}
           MASTER_BINARY_RELEASE_PREFIX: ${{ inputs.engine_profile == 'Void Engine Max — Full features' && 'engine-master-max-' || 'engine-master-lite-' }}
           MASTER_BINARY_SOURCE_SHA: ${{ github.sha }}
@@ -152,8 +169,8 @@ jobs:
           MASTER_BINARY_OUTPUT: target/master/void
           MASTER_TEMPLATE_ASSET: ${{ inputs.engine_profile == 'Void Engine Max — Full features' && 'void-engine-max-macos-template.dmg' || 'void-engine-lite-macos-template.dmg' }}
           MASTER_TEMPLATE_OUTPUT: target/master/void-template.dmg
-          MASTER_SIDECAR_ASSETS: ${{ inputs.engine_profile == 'Void Engine Max — Full features' && (inputs.multi_arch && 'cavern-aarch64-apple-darwin,cavern-x86_64-apple-darwin' || (runner.arch == 'ARM64' && 'cavern-aarch64-apple-darwin' || 'cavern-x86_64-apple-darwin')) || '' }}
-          MASTER_SIDECAR_DIR: ${{ inputs.engine_profile == 'Void Engine Max — Full features' && 'target/master/sidecars' || '' }}
+          MASTER_SIDECAR_ASSETS: ${{ inputs.engine_profile == 'Void Engine Max — Full features' && inputs.dolby_atmos && (inputs.multi_arch && 'cavern-aarch64-apple-darwin,cavern-x86_64-apple-darwin' || (runner.arch == 'ARM64' && 'cavern-aarch64-apple-darwin' || 'cavern-x86_64-apple-darwin')) || '' }}
+          MASTER_SIDECAR_DIR: ${{ inputs.engine_profile == 'Void Engine Max — Full features' && inputs.dolby_atmos && 'target/master/sidecars' || '' }}
         run: node scripts/prepare-macos-build.mjs
       - name: Package macOS app and DMG
         env:
@@ -162,7 +179,7 @@ jobs:
           APP_VERSION: ${{ inputs.version }}
           MASTER_BINARY_PATH: target/master/void
           MASTER_TEMPLATE_DMG: target/master/void-template.dmg
-          SIDECAR_DIR: ${{ inputs.engine_profile == 'Void Engine Max — Full features' && 'target/master/sidecars' || '' }}
+          SIDECAR_DIR: ${{ inputs.engine_profile == 'Void Engine Max — Full features' && inputs.dolby_atmos && 'target/master/sidecars' || '' }}
           ENGINE_PROFILE: ${{ inputs.engine_profile == 'Void Engine Max — Full features' && 'max' || 'lite' }}
         run: bash scripts/package-macos-dmg.sh
       - uses: actions/upload-artifact@v7.0.2
@@ -173,6 +190,7 @@ jobs:
 
   build-macos-pkg:
     name: macOS pkg
+    needs: validate-inputs
     if: ${{ inputs.build_macos && (inputs.macos_format == 'pkg' || inputs.macos_format == 'both') }}
     runs-on: macos-15
     steps:
@@ -200,13 +218,14 @@ jobs:
           APP_FULLSCREEN: ${{ inputs.fullscreen }}
           APP_NEW_WINDOW: ${{ inputs.new_window }}
           APP_HIDE_TITLE_BAR: ${{ inputs.hide_title_bar }}
+          APP_DOLBY_ATMOS: ${{ inputs.engine_profile == 'Void Engine Max — Full features' && inputs.dolby_atmos }}
           GH_TOKEN: ${{ github.token }}
           MASTER_BINARY_RELEASE_PREFIX: ${{ inputs.engine_profile == 'Void Engine Max — Full features' && 'engine-master-max-' || 'engine-master-lite-' }}
           MASTER_BINARY_SOURCE_SHA: ${{ github.sha }}
           MASTER_BINARY_ASSET: ${{ inputs.multi_arch && (inputs.engine_profile == 'Void Engine Max — Full features' && 'void-engine-max-macos-universal' || 'void-engine-lite-macos-universal') || format('void-engine-{0}-macos-{1}', inputs.engine_profile == 'Void Engine Max — Full features' && 'max' || 'lite', runner.arch == 'ARM64' && 'aarch64' || 'x86_64') }}
           MASTER_BINARY_OUTPUT: target/master/void
-          MASTER_SIDECAR_ASSETS: ${{ inputs.engine_profile == 'Void Engine Max — Full features' && (inputs.multi_arch && 'cavern-aarch64-apple-darwin,cavern-x86_64-apple-darwin' || (runner.arch == 'ARM64' && 'cavern-aarch64-apple-darwin' || 'cavern-x86_64-apple-darwin')) || '' }}
-          MASTER_SIDECAR_DIR: ${{ inputs.engine_profile == 'Void Engine Max — Full features' && 'target/master/sidecars' || '' }}
+          MASTER_SIDECAR_ASSETS: ${{ inputs.engine_profile == 'Void Engine Max — Full features' && inputs.dolby_atmos && (inputs.multi_arch && 'cavern-aarch64-apple-darwin,cavern-x86_64-apple-darwin' || (runner.arch == 'ARM64' && 'cavern-aarch64-apple-darwin' || 'cavern-x86_64-apple-darwin')) || '' }}
+          MASTER_SIDECAR_DIR: ${{ inputs.engine_profile == 'Void Engine Max — Full features' && inputs.dolby_atmos && 'target/master/sidecars' || '' }}
         run: node scripts/prepare-macos-build.mjs
       - name: Package macOS app and PKG installer
         env:
@@ -214,7 +233,7 @@ jobs:
           APP_SLUG: ${{ steps.configure.outputs.app_slug }}
           APP_VERSION: ${{ inputs.version }}
           MASTER_BINARY_PATH: target/master/void
-          SIDECAR_DIR: ${{ inputs.engine_profile == 'Void Engine Max — Full features' && 'target/master/sidecars' || '' }}
+          SIDECAR_DIR: ${{ inputs.engine_profile == 'Void Engine Max — Full features' && inputs.dolby_atmos && 'target/master/sidecars' || '' }}
           ENGINE_PROFILE: ${{ inputs.engine_profile == 'Void Engine Max — Full features' && 'max' || 'lite' }}
         run: bash scripts/package-macos-pkg.sh
       - uses: actions/upload-artifact@v7.0.2
@@ -225,6 +244,7 @@ jobs:
 
   build-windows-exe:
     name: Windows exe
+    needs: validate-inputs
     if: ${{ inputs.build_windows && (inputs.windows_format == 'exe' || inputs.windows_format == 'both') }}
     runs-on: windows-2025
     steps:
@@ -255,13 +275,14 @@ jobs:
           APP_FULLSCREEN: ${{ inputs.fullscreen }}
           APP_NEW_WINDOW: ${{ inputs.new_window }}
           APP_HIDE_TITLE_BAR: ${{ inputs.hide_title_bar }}
+          APP_DOLBY_ATMOS: ${{ inputs.engine_profile == 'Void Engine Max — Full features' && inputs.dolby_atmos }}
           GH_TOKEN: ${{ github.token }}
           MASTER_BINARY_RELEASE_PREFIX: ${{ inputs.engine_profile == 'Void Engine Max — Full features' && 'engine-master-max-' || 'engine-master-lite-' }}
           MASTER_BINARY_SOURCE_SHA: ${{ github.sha }}
           MASTER_BINARY_ASSET: ${{ inputs.engine_profile == 'Void Engine Max — Full features' && 'void-engine-max-windows-x86_64.exe' || 'void-engine-lite-windows-x86_64.exe' }}
           MASTER_BINARY_OUTPUT: target/master/void.exe
-          MASTER_SIDECAR_ASSET: ${{ inputs.engine_profile == 'Void Engine Max — Full features' && 'cavern-x86_64-pc-windows-msvc.exe' || '' }}
-          MASTER_SIDECAR_OUTPUT: ${{ inputs.engine_profile == 'Void Engine Max — Full features' && 'target/master/cavern-x86_64-pc-windows-msvc.exe' || '' }}
+          MASTER_SIDECAR_ASSET: ${{ inputs.engine_profile == 'Void Engine Max — Full features' && inputs.dolby_atmos && 'cavern-x86_64-pc-windows-msvc.exe' || '' }}
+          MASTER_SIDECAR_OUTPUT: ${{ inputs.engine_profile == 'Void Engine Max — Full features' && inputs.dolby_atmos && 'target/master/cavern-x86_64-pc-windows-msvc.exe' || '' }}
         run: node scripts/prepare-windows-build.mjs
       - name: Apply per-app Windows executable icon
         shell: pwsh
@@ -285,6 +306,7 @@ jobs:
 
   build-windows-msi:
     name: Windows msi
+    needs: validate-inputs
     if: ${{ inputs.build_windows && (inputs.windows_format == 'msi' || inputs.windows_format == 'both') }}
     runs-on: windows-2025
     steps:
@@ -315,13 +337,14 @@ jobs:
           APP_FULLSCREEN: ${{ inputs.fullscreen }}
           APP_NEW_WINDOW: ${{ inputs.new_window }}
           APP_HIDE_TITLE_BAR: ${{ inputs.hide_title_bar }}
+          APP_DOLBY_ATMOS: ${{ inputs.engine_profile == 'Void Engine Max — Full features' && inputs.dolby_atmos }}
           GH_TOKEN: ${{ github.token }}
           MASTER_BINARY_RELEASE_PREFIX: ${{ inputs.engine_profile == 'Void Engine Max — Full features' && 'engine-master-max-' || 'engine-master-lite-' }}
           MASTER_BINARY_SOURCE_SHA: ${{ github.sha }}
           MASTER_BINARY_ASSET: ${{ inputs.engine_profile == 'Void Engine Max — Full features' && 'void-engine-max-windows-x86_64.exe' || 'void-engine-lite-windows-x86_64.exe' }}
           MASTER_BINARY_OUTPUT: target/master/void.exe
-          MASTER_SIDECAR_ASSET: ${{ inputs.engine_profile == 'Void Engine Max — Full features' && 'cavern-x86_64-pc-windows-msvc.exe' || '' }}
-          MASTER_SIDECAR_OUTPUT: ${{ inputs.engine_profile == 'Void Engine Max — Full features' && 'target/master/cavern-x86_64-pc-windows-msvc.exe' || '' }}
+          MASTER_SIDECAR_ASSET: ${{ inputs.engine_profile == 'Void Engine Max — Full features' && inputs.dolby_atmos && 'cavern-x86_64-pc-windows-msvc.exe' || '' }}
+          MASTER_SIDECAR_OUTPUT: ${{ inputs.engine_profile == 'Void Engine Max — Full features' && inputs.dolby_atmos && 'target/master/cavern-x86_64-pc-windows-msvc.exe' || '' }}
         run: node scripts/prepare-windows-build.mjs
       - name: Package Windows MSI
         env:
@@ -329,7 +352,7 @@ jobs:
           APP_SLUG: ${{ steps.configure.outputs.app_slug }}
           APP_VERSION: ${{ inputs.version }}
           MASTER_BINARY_PATH: target/master/void.exe
-          SIDECAR_BINARY_PATH: ${{ inputs.engine_profile == 'Void Engine Max — Full features' && 'target/master/cavern-x86_64-pc-windows-msvc.exe' || '' }}
+          SIDECAR_BINARY_PATH: ${{ inputs.engine_profile == 'Void Engine Max — Full features' && inputs.dolby_atmos && 'target/master/cavern-x86_64-pc-windows-msvc.exe' || '' }}
         shell: pwsh
         run: ./scripts/package-windows-msi.ps1
       - uses: actions/upload-artifact@v7.0.2
@@ -340,6 +363,7 @@ jobs:
 
   build-linux-deb:
     name: Linux deb
+    needs: validate-inputs
     if: ${{ inputs.build_linux && (inputs.linux_format == 'deb' || inputs.linux_format == 'both') }}
     runs-on: ubuntu-22.04
     steps:
@@ -387,6 +411,7 @@ jobs:
 
   build-linux-appimage:
     name: Linux appimage
+    needs: validate-inputs
     if: ${{ inputs.build_linux && (inputs.linux_format == 'appimage' || inputs.linux_format == 'both') }}
     runs-on: ubuntu-22.04
     steps:
@@ -490,6 +515,7 @@ jobs:
 
   build-android-apk:
     name: Android apk
+    needs: validate-inputs
     if: ${{ inputs.build_android && (inputs.android_format == 'apk' || inputs.android_format == 'both') }}
     runs-on: ubuntu-24.04
     env:
@@ -540,6 +566,7 @@ jobs:
 
   build-android-aab:
     name: Android aab
+    needs: validate-inputs
     if: ${{ inputs.build_android && (inputs.android_format == 'aab' || inputs.android_format == 'both') }}
     runs-on: ubuntu-24.04
     env:

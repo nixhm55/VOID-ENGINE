@@ -51,6 +51,7 @@ pub(crate) struct EngineSnapshot {
     pub(crate) channels: Option<u16>,
     pub(crate) is_dop: bool,
     pub(crate) is_atmos: bool,
+    pub(crate) atmos_supported: bool,
     pub(crate) atmos_object_count: u16,
 }
 
@@ -75,6 +76,7 @@ impl Default for EngineSnapshot {
             channels: None,
             is_dop: false,
             is_atmos: false,
+            atmos_supported: CavernSupervisor::is_supported(),
             atmos_object_count: 0,
         }
     }
@@ -146,10 +148,13 @@ impl AudioEngine {
     }
 
     pub(crate) fn snapshot(&self) -> EngineSnapshot {
-        self.snapshot
+        let mut snap = self
+            .snapshot
             .lock()
             .map(|s| s.clone())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        snap.atmos_supported = CavernSupervisor::is_supported();
+        snap
     }
 
     pub(crate) fn list_output_devices(&self) -> Vec<OutputDeviceInfo> {

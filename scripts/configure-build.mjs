@@ -41,6 +41,7 @@ config.width = Number(process.env.APP_WIDTH) || config.width || 1200;
 config.height = Number(process.env.APP_HEIGHT) || config.height || 780;
 config.fullscreen = process.env.APP_FULLSCREEN === 'true';
 config.new_window = process.env.APP_NEW_WINDOW === 'true';
+config.dolby_atmos = process.env.APP_DOLBY_ATMOS === 'true';
 fs.writeFileSync('void.json', `${JSON.stringify(config, null, 2)}\n`);
 fs.mkdirSync('dist', { recursive: true });
 fs.writeFileSync('dist/void.json', `${JSON.stringify(config, null, 2)}\n`);

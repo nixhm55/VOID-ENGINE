@@ -59,6 +59,7 @@
 
   const voidAudio = Object.freeze({
     version: '1.0.0',
+    atmosSupported: Boolean(window.__voidAtmosSupported),
     play(source, options = {}) {
       const payload = typeof source === 'string' ? { ...options, source } : { ...(source || {}) };
       return call('audio.play', payload);

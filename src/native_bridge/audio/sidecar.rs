@@ -3,7 +3,10 @@ use std::{
     io::{self, Read, Write},
     path::PathBuf,
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
+    },
     time::{Duration, Instant},
 };
 
@@ -138,6 +141,10 @@ impl Default for SupervisorState {
     }
 }
 
+/// Runtime opt-in gate controlled by `void.json` (`"dolby_atmos": true`).
+/// Defaults to `false` so non-Atmos `max` builds never probe or spawn `cavern-sidecar`.
+static DOLBY_ATMOS_ENABLED: AtomicBool = AtomicBool::new(false);
+
 /// Global lazy-spawn + 4-minute auto-sleep supervisor for `cavern-sidecar`.
 pub(crate) struct CavernSupervisor {
     state: Arc<Mutex<SupervisorState>>,
@@ -152,9 +159,27 @@ impl CavernSupervisor {
         })
     }
 
+    pub(crate) fn set_enabled(enabled: bool) {
+        DOLBY_ATMOS_ENABLED.store(enabled, Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_enabled() -> bool {
+        DOLBY_ATMOS_ENABLED.load(Ordering::SeqCst)
+    }
+
+    /// True only when `void.json` opted into `dolby_atmos: true` AND the
+    /// `cavern` sidecar binary is present.
+    pub(crate) fn is_supported() -> bool {
+        Self::is_enabled() && Self::resolve_binary_path().is_some()
+    }
+
     /// Resolves the platform-specific `cavern` sidecar binary adjacent to the
     /// running VOID executable (or via `VOID_CAVERN_SIDECAR` override for tests).
+    /// Returns `None` immediately when `dolby_atmos` is disabled in `void.json`.
     pub(crate) fn resolve_binary_path() -> Option<PathBuf> {
+        if !Self::is_enabled() {
+            return None;
+        }
         if let Ok(override_path) = env::var("VOID_CAVERN_SIDECAR") {
             let p = PathBuf::from(override_path);
             if p.is_file() {
@@ -354,6 +379,13 @@ fn ensure_spawned(
     st: &mut SupervisorState,
     shared: &Arc<Mutex<SupervisorState>>,
 ) -> io::Result<()> {
+    if !CavernSupervisor::is_enabled() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Dolby Atmos decoding is disabled in this build (void.json dolby_atmos is false). Rebuild with the Max profile and the Dolby Atmos option enabled.",
+        ));
+    }
+
     if let Some(proc) = st.proc.as_mut() {
         if proc.child.try_wait()?.is_none() {
             return Ok(());
@@ -511,15 +543,22 @@ mod tests {
     #[test]
     fn supervisor_starts_lazy_and_shuts_down_cleanly() {
         let sup = CavernSupervisor::global();
-        // Lazy invariant: never spawned until Atmos is actually requested.
+        // Disabled by default: never resolves or spawns sidecar.
+        CavernSupervisor::set_enabled(false);
+        assert!(!CavernSupervisor::is_supported());
+        assert!(CavernSupervisor::resolve_binary_path().is_none());
+        let disabled_err = sup.open_path("/tmp/nonexistent.m4a").unwrap_err();
+        assert_eq!(disabled_err.kind(), io::ErrorKind::Unsupported);
         assert!(!sup.is_running());
 
-        // When a compiled cavern-sidecar binary and sample .m4a are provided,
+        // When enabled and a compiled cavern-sidecar binary + sample .m4a are provided,
         // verify full lazy-spawn -> decode -> mode switch -> clean reap.
         if let (Ok(_), true) = (
             env::var("VOID_CAVERN_SIDECAR"),
             std::path::Path::new("/tmp/test_atmos.m4a").is_file(),
         ) {
+            CavernSupervisor::set_enabled(true);
+            assert!(CavernSupervisor::is_supported());
             let meta = sup
                 .open_path("/tmp/test_atmos.m4a")
                 .expect("sidecar should open Atmos .m4a");
@@ -541,6 +580,7 @@ mod tests {
         }
 
         sup.shutdown();
+        CavernSupervisor::set_enabled(false);
         assert!(!sup.is_running());
     }
 }
