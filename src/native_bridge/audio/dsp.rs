@@ -350,6 +350,206 @@ fn design_biquad(
     }
 }
 
+/// Number of polyphase sub-phases in `StereoResampler` (linearly interpolated).
+const RESAMPLER_PHASES: usize = 64;
+
+/// Real-time band-limited Kaiser-windowed sinc stereo resampler.
+/// When `in_rate == out_rate`, operates in zero-cost bypass mode (`is_active() == false`).
+/// When `in_rate != out_rate` (e.g., 88.2 kHz DSD or 96/176.4/192 kHz Hi-Res Lossless
+/// playing on a 48 kHz or 44.1 kHz shared-mode macOS CoreAudio device), converts cleanly
+/// with >90 dB anti-aliasing stopband rejection and exact 1.000x pitch & speed.
+pub(crate) struct StereoResampler {
+    in_rate: u32,
+    out_rate: u32,
+    ratio: f64,
+    half_taps: usize,
+    total_taps: usize,
+    phases: Vec<f32>,
+    buf_l: Vec<f32>,
+    buf_r: Vec<f32>,
+    pos: f64,
+}
+
+impl StereoResampler {
+    pub(crate) fn new(in_rate: u32, out_rate: u32) -> Self {
+        let mut r = Self {
+            in_rate: 0,
+            out_rate: 0,
+            ratio: 1.0,
+            half_taps: 0,
+            total_taps: 0,
+            phases: Vec::new(),
+            buf_l: Vec::new(),
+            buf_r: Vec::new(),
+            pos: 0.0,
+        };
+        r.configure(in_rate, out_rate);
+        r
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.in_rate != self.out_rate && self.in_rate > 0 && self.out_rate > 0
+    }
+
+    pub(crate) fn configure(&mut self, in_rate: u32, out_rate: u32) {
+        let in_sr = in_rate.max(8_000);
+        let out_sr = out_rate.max(8_000);
+        if self.in_rate == in_sr && self.out_rate == out_sr {
+            self.reset();
+            return;
+        }
+        self.in_rate = in_sr;
+        self.out_rate = out_sr;
+        self.ratio = in_sr as f64 / out_sr as f64;
+
+        if in_sr == out_sr {
+            self.half_taps = 0;
+            self.total_taps = 0;
+            self.phases.clear();
+            self.buf_l.clear();
+            self.buf_r.clear();
+            self.pos = 0.0;
+            return;
+        }
+
+        // Scale kernel half-width with downsampling factor so anti-aliasing cutoff
+        // stays sharp (flat 0..20 kHz, >90 dB stopband before output Nyquist).
+        let down_scale = self.ratio.max(1.0);
+        let half_taps = ((16.0 * down_scale).ceil() as usize).clamp(16, 64);
+        let total_taps = half_taps * 2;
+        let fc = if in_sr > out_sr {
+            (0.455 / down_scale).clamp(0.01, 0.455)
+        } else {
+            0.455
+        };
+        let beta = 9.0;
+        let inv_i0_beta = 1.0 / bessel_i0(beta);
+
+        let mut phases = vec![0.0f32; (RESAMPLER_PHASES + 1) * total_taps];
+        for p in 0..=RESAMPLER_PHASES {
+            let frac = p as f64 / RESAMPLER_PHASES as f64;
+            let row = &mut phases[p * total_taps..(p + 1) * total_taps];
+            let mut sum = 0.0f64;
+            for (k, slot) in row.iter_mut().enumerate() {
+                let d = (half_taps as f64 - 1.0 - k as f64) + frac;
+                let norm = d / half_taps as f64;
+                if norm.abs() >= 1.0 {
+                    *slot = 0.0;
+                    continue;
+                }
+                let sinc = if d.abs() < 1e-12 {
+                    2.0 * fc
+                } else {
+                    let x = 2.0 * PI * fc * d;
+                    x.sin() / (PI * d)
+                };
+                let win = bessel_i0(beta * (1.0 - norm * norm).max(0.0).sqrt()) * inv_i0_beta;
+                let v = sinc * win;
+                *slot = v as f32;
+                sum += v;
+            }
+            if sum.abs() > 1e-12 {
+                let inv = (1.0 / sum) as f32;
+                for slot in row.iter_mut() {
+                    *slot *= inv;
+                }
+            }
+        }
+
+        self.half_taps = half_taps;
+        self.total_taps = total_taps;
+        self.phases = phases;
+        self.reset();
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.buf_l.clear();
+        self.buf_r.clear();
+        if self.half_taps > 0 {
+            self.buf_l.resize(self.half_taps, 0.0);
+            self.buf_r.resize(self.half_taps, 0.0);
+            self.pos = self.half_taps as f64;
+        } else {
+            self.pos = 0.0;
+        }
+    }
+
+    /// Resamples interleaved stereo `in_stereo` into `out_stereo` (cleared first).
+    /// Returns the number of output stereo frames written.
+    pub(crate) fn process(&mut self, in_stereo: &[f32], out_stereo: &mut Vec<f32>) -> usize {
+        out_stereo.clear();
+        if !self.is_active() {
+            out_stereo.extend_from_slice(in_stereo);
+            return in_stereo.len() / 2;
+        }
+
+        let in_frames = in_stereo.len() / 2;
+        if in_frames == 0 {
+            return 0;
+        }
+
+        self.buf_l.reserve(in_frames);
+        self.buf_r.reserve(in_frames);
+        for frame in in_stereo.chunks_exact(2) {
+            self.buf_l.push(frame[0]);
+            self.buf_r.push(frame[1]);
+        }
+
+        let half = self.half_taps;
+        let total = self.total_taps;
+        let est_out = ((in_frames as f64 / self.ratio).ceil() as usize) + 8;
+        out_stereo.reserve(est_out * 2);
+
+        while (self.pos.floor() as usize) + half < self.buf_l.len() {
+            let base = self.pos.floor() as usize;
+            let frac = self.pos - base as f64;
+            let phase_f = frac * RESAMPLER_PHASES as f64;
+            let p0 = (phase_f.floor() as usize).min(RESAMPLER_PHASES - 1);
+            let alpha = (phase_f - p0 as f64) as f32;
+
+            let row0 = &self.phases[p0 * total..(p0 + 1) * total];
+            let row1 = &self.phases[(p0 + 1) * total..(p0 + 2) * total];
+            let start = base + 1 - half;
+            let sl = &self.buf_l[start..start + total];
+            let sr = &self.buf_r[start..start + total];
+
+            let mut acc_l = 0.0f32;
+            let mut acc_r = 0.0f32;
+            for k in 0..total {
+                let h = row0[k] + alpha * (row1[k] - row0[k]);
+                acc_l += h * sl[k];
+                acc_r += h * sr[k];
+            }
+            out_stereo.push(acc_l);
+            out_stereo.push(acc_r);
+            self.pos += self.ratio;
+        }
+
+        let keep_from = (self.pos.floor() as usize).saturating_sub(half);
+        if keep_from > 0 {
+            self.buf_l.drain(..keep_from);
+            self.buf_r.drain(..keep_from);
+            self.pos -= keep_from as f64;
+        }
+
+        out_stereo.len() / 2
+    }
+}
+
+fn bessel_i0(x: f64) -> f64 {
+    let mut sum = 1.0;
+    let mut term = 1.0;
+    let half_x = 0.5 * x;
+    for k in 1..=32 {
+        term *= (half_x / k as f64).powi(2);
+        sum += term;
+        if term < sum * 1e-15 {
+            break;
+        }
+    }
+    sum
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,5 +589,93 @@ mod tests {
         let mut buf = original.clone();
         dsp.process_interleaved_stereo(&mut buf);
         assert_eq!(buf, original);
+    }
+
+    #[test]
+    fn resampler_preserves_pitch_and_duration_for_hires_to_48khz() {
+        for (in_rate, out_rate) in [
+            (88_200u32, 48_000u32),
+            (176_400u32, 48_000u32),
+            (44_100u32, 48_000u32),
+            (88_200u32, 44_100u32),
+        ] {
+            let mut resampler = StereoResampler::new(in_rate, out_rate);
+            assert!(resampler.is_active());
+
+            // Generate 0.25 seconds of a 1000 Hz stereo sine wave at `in_rate`
+            let duration_sec = 0.25f64;
+            let in_frames = (in_rate as f64 * duration_sec).round() as usize;
+            let mut input = Vec::with_capacity(in_frames * 2);
+            for i in 0..in_frames {
+                let s = (2.0 * PI * 1000.0 * i as f64 / in_rate as f64).sin() as f32 * 0.7;
+                input.push(s);
+                input.push(-s);
+            }
+
+            // Stream in realistic 1024-frame chunks
+            let mut output = Vec::new();
+            let mut chunk_out = Vec::new();
+            for chunk in input.chunks(1024 * 2) {
+                resampler.process(chunk, &mut chunk_out);
+                output.extend_from_slice(&chunk_out);
+            }
+
+            let out_frames = output.len() / 2;
+            let expected_frames = (out_rate as f64 * duration_sec).round() as usize;
+            assert!(
+                out_frames.abs_diff(expected_frames) <= 64,
+                "{in_rate}->{out_rate}: expected ~{expected_frames} frames, got {out_frames}"
+            );
+
+            // Check exact 1000 Hz pitch and high SNR in steady state (skip filter warm-up)
+            let left: Vec<f32> = output.iter().step_by(2).copied().collect();
+            let steady = &left[128..128 + 2048];
+            let n = steady.len();
+            let nf = n as f64;
+            let two_pi = 2.0 * PI;
+
+            let mut peak_bin = 0usize;
+            let mut peak_mag2 = 0.0f64;
+            let mut sig_pow = 0.0f64;
+            let mut noise_pow = 0.0f64;
+            let k_expected = (1000.0 * nf / out_rate as f64).round() as usize;
+            let k_max = ((20_000.0 * nf / out_rate as f64).floor() as usize).min(n / 2 - 1);
+
+            for k in 1..=k_max {
+                let step = two_pi * k as f64 / nf;
+                let mut re = 0.0f64;
+                let mut im = 0.0f64;
+                for (i, &s) in steady.iter().enumerate() {
+                    let phase = two_pi * i as f64 / nf;
+                    let w = 0.35875 - 0.48829 * phase.cos() + 0.14128 * (2.0 * phase).cos()
+                        - 0.01168 * (3.0 * phase).cos();
+                    let x = s as f64 * w;
+                    let angle = step * i as f64;
+                    re += x * angle.cos();
+                    im -= x * angle.sin();
+                }
+                let mag2 = re * re + im * im;
+                if mag2 > peak_mag2 {
+                    peak_mag2 = mag2;
+                    peak_bin = k;
+                }
+                if k.abs_diff(k_expected) <= 3 {
+                    sig_pow += mag2;
+                } else {
+                    noise_pow += mag2;
+                }
+            }
+
+            let peak_hz = peak_bin as f64 * out_rate as f64 / nf;
+            assert!(
+                peak_bin.abs_diff(k_expected) <= 1,
+                "{in_rate}->{out_rate}: expected 1000 Hz peak (bin {k_expected}), got {peak_hz:.1} Hz (bin {peak_bin})"
+            );
+            let snr = 10.0 * (sig_pow / noise_pow.max(1e-18)).log10();
+            assert!(
+                snr > 75.0,
+                "{in_rate}->{out_rate}: expected SNR > 75 dB, got {snr:.1} dB"
+            );
+        }
     }
 }

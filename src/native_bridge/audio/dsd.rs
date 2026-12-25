@@ -887,6 +887,8 @@ mod tests {
 
         let mut sig_pow = 0.0f64;
         let mut noise_pow = 0.0f64;
+        let mut peak_bin = 0usize;
+        let mut peak_mag2 = 0.0f64;
         for k in k_min..=k_max {
             let step = two_pi * k as f64 / nf;
             let mut re = 0.0f64;
@@ -897,6 +899,10 @@ mod tests {
                 im -= x * angle.sin();
             }
             let mag2 = re * re + im * im;
+            if mag2 > peak_mag2 {
+                peak_mag2 = mag2;
+                peak_bin = k;
+            }
             // 4-term Blackman-Harris main lobe spans ±3 bins around the fundamental
             if k.abs_diff(k_sig) <= 3 {
                 sig_pow += mag2;
@@ -904,6 +910,11 @@ mod tests {
                 noise_pow += mag2;
             }
         }
+        let peak_hz = peak_bin as f64 * sample_rate / nf;
+        assert!(
+            peak_bin.abs_diff(k_sig) <= 1,
+            "expected peak near {freq_hz} Hz (bin {k_sig}), got {peak_hz:.1} Hz (bin {peak_bin})"
+        );
         10.0 * (sig_pow / noise_pow.max(1e-18)).log10()
     }
 
@@ -934,6 +945,8 @@ mod tests {
             };
             let mut stream = AudioStream::open(&spec, None).unwrap();
             let info = probe_dsd(&mut stream).unwrap().unwrap();
+            let expected_frames =
+                (info.total_dsd_samples / (dsd_rate / 88_200) as u64) as usize;
             let mut dec = DsdDecoder::new(
                 stream,
                 info,
@@ -954,6 +967,13 @@ mod tests {
             }
 
             let left: Vec<f32> = stereo.iter().step_by(2).copied().collect();
+            // Exact 1.000x frame-count check (4 bytes/frame DSD64, 16 bytes/frame DSD256)
+            assert_eq!(
+                left.len(),
+                expected_frames,
+                "{label}: expected exact {expected_frames} PCM frames at 88.2 kHz, got {}",
+                left.len()
+            );
             // Skip initial FIR warm-up transient (~256 samples)
             assert!(left.len() > 2048, "{label}: too few decoded samples");
             let steady = &left[256..left.len() - 64];

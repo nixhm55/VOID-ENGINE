@@ -8,7 +8,7 @@ pub(crate) mod stream;
 
 use self::{
     decoder::{ActiveDecoder, DecodedTrackInfo},
-    dsp::{DspChain, EqBandSpec},
+    dsp::{DspChain, EqBandSpec, StereoResampler},
     output::{AudioOutput, OutputDeviceInfo},
     sidecar::{AtmosRenderMode, CavernSupervisor},
     stream::{BufferMetrics, StreamSpec, DEFAULT_STREAM_CACHE_BYTES},
@@ -185,6 +185,7 @@ struct WorkerState {
     track_id: Option<String>,
     output: Option<AudioOutput>,
     dsp: DspChain,
+    resampler: StereoResampler,
     metrics: Arc<BufferMetrics>,
     playing: bool,
     eof_reached: bool,
@@ -195,6 +196,7 @@ struct WorkerState {
     proxy: Option<EventLoopProxy<UserEvent>>,
     last_telemetry: Instant,
     decode_buf: Vec<f32>,
+    resample_buf: Vec<f32>,
 }
 
 fn current_position_sec(st: &WorkerState) -> f64 {
@@ -220,6 +222,7 @@ fn run_worker(rx: Receiver<EngineCommand>, snapshot: Arc<Mutex<EngineSnapshot>>)
         track_id: None,
         output: None,
         dsp: DspChain::new(48_000),
+        resampler: StereoResampler::new(48_000, 48_000),
         metrics: Arc::new(BufferMetrics::default()),
         playing: false,
         eof_reached: false,
@@ -230,6 +233,7 @@ fn run_worker(rx: Receiver<EngineCommand>, snapshot: Arc<Mutex<EngineSnapshot>>)
         proxy: None,
         last_telemetry: Instant::now(),
         decode_buf: vec![0.0f32; DECODE_CHUNK_FRAMES * 2],
+        resample_buf: Vec::with_capacity(DECODE_CHUNK_FRAMES * 4),
     };
 
     loop {
@@ -269,14 +273,35 @@ fn run_worker(rx: Receiver<EngineCommand>, snapshot: Arc<Mutex<EngineSnapshot>>)
                         st.eof_reached = true;
                     }
                     Ok(frames) => {
-                        let floats = frames * 2;
-                        st.dsp.process_interleaved_stereo(&mut st.decode_buf[..floats]);
-                        if let Some(out) = st.output.as_mut() {
+                        let raw_floats = frames * 2;
+                        let out_floats = if st.resampler.is_active() {
+                            let resampled_frames = st
+                                .resampler
+                                .process(&st.decode_buf[..raw_floats], &mut st.resample_buf);
+                            let f = resampled_frames * 2;
+                            if f > 0 {
+                                st.dsp.process_interleaved_stereo(&mut st.resample_buf[..f]);
+                            }
+                            f
+                        } else {
+                            st.dsp.process_interleaved_stereo(&mut st.decode_buf[..raw_floats]);
+                            raw_floats
+                        };
+                        if out_floats > 0 {
                             let mut offset = 0;
-                            while offset < floats && st.playing {
-                                let pushed = out.push_stereo(&st.decode_buf[offset..floats]);
+                            while offset < out_floats && st.playing {
+                                let pushed = if let Some(out) = st.output.as_mut() {
+                                    let slice = if st.resampler.is_active() {
+                                        &st.resample_buf[offset..out_floats]
+                                    } else {
+                                        &st.decode_buf[offset..out_floats]
+                                    };
+                                    out.push_stereo(slice)
+                                } else {
+                                    break;
+                                };
                                 offset += pushed;
-                                if offset < floats {
+                                if offset < out_floats {
                                     // Poll commands while waiting for ringbuf space so
                                     // Pause/Seek/Stop respond immediately without waiting.
                                     if let Ok(cmd) = rx.try_recv() {
@@ -400,6 +425,8 @@ fn handle_command(
                         st.bit_perfect,
                     ) {
                         Ok(out) => {
+                            st.resampler
+                                .configure(info.output_sample_rate, out.sample_rate);
                             st.dsp.set_sample_rate(out.sample_rate);
                             st.dsp.set_track_lufs(info.default_track_lufs);
                             st.dsp.set_bypass(st.bit_perfect || info.is_dop);
@@ -498,6 +525,7 @@ fn handle_command(
                     if let Some(out) = &st.output {
                         out.request_flush();
                     }
+                    st.resampler.reset();
                     st.eof_reached = false;
                     st.dsp.trigger_fade_in();
                     st.last_telemetry = Instant::now();
@@ -550,6 +578,8 @@ fn handle_command(
                 if let Ok(new_out) =
                     AudioOutput::open(dev_id.as_deref(), info.output_sample_rate, st.bit_perfect)
                 {
+                    st.resampler
+                        .configure(info.output_sample_rate, new_out.sample_rate);
                     st.dsp.set_sample_rate(new_out.sample_rate);
                     st.dsp.trigger_fade_in();
                     new_out.set_playing(st.playing);
