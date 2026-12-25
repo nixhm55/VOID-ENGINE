@@ -1,0 +1,108 @@
+{
+  "format": 1,
+  "restore": {
+    "/Users/mohammednisam/Works/vs/MAIN/TOOL/VOID/sidecars/cavern-sidecar/CavernSidecar.csproj": {}
+  },
+  "projects": {
+    "/Users/mohammednisam/Works/vs/MAIN/TOOL/VOID/sidecars/cavern-sidecar/CavernSidecar.csproj": {
+      "version": "1.0.0",
+      "restore": {
+        "projectUniqueName": "/Users/mohammednisam/Works/vs/MAIN/TOOL/VOID/sidecars/cavern-sidecar/CavernSidecar.csproj",
+        "projectName": "cavern-sidecar",
+        "projectPath": "/Users/mohammednisam/Works/vs/MAIN/TOOL/VOID/sidecars/cavern-sidecar/CavernSidecar.csproj",
+        "packagesPath": "/Users/mohammednisam/.gemini/users/user3/.nuget/packages/",
+        "outputPath": "/Users/mohammednisam/Works/vs/MAIN/TOOL/VOID/sidecars/cavern-sidecar/obj/",
+        "projectStyle": "PackageReference",
+        "configFilePaths": [
+          "/Users/mohammednisam/.gemini/users/user3/.nuget/NuGet/NuGet.Config"
+        ],
+        "originalTargetFrameworks": [
+          "net9.0"
+        ],
+        "sources": {
+          "/Users/mohammednisam/.gemini/users/user3/.local-nuget": {}
+        },
+        "frameworks": {
+          "net9.0": {
+            "targetAlias": "net9.0",
+            "projectReferences": {}
+          }
+        },
+        "warningProperties": {
+          "warnAsError": [
+            "NU1605"
+          ]
+        },
+        "restoreAuditProperties": {
+          "enableAudit": "true",
+          "auditLevel": "low",
+          "auditMode": "direct"
+        },
+        "SdkAnalysisLevel": "9.0.300"
+      },
+      "frameworks": {
+        "net9.0": {
+          "targetAlias": "net9.0",
+          "dependencies": {
+            "Cavern": {
+              "target": "Package",
+              "version": "[2.1.0, )"
+            },
+            "Cavern.Format": {
+              "target": "Package",
+              "version": "[2.1.0, )"
+            },
+            "Microsoft.DotNet.ILCompiler": {
+              "suppressParent": "All",
+              "target": "Package",
+              "version": "[9.0.23, )",
+              "autoReferenced": true
+            },
+            "Microsoft.NET.ILLink.Tasks": {
+              "suppressParent": "All",
+              "target": "Package",
+              "version": "[9.0.23, )",
+              "autoReferenced": true
+            }
+          },
+          "imports": [
+            "net461",
+            "net462",
+            "net47",
+            "net471",
+            "net472",
+            "net48",
+            "net481"
+          ],
+          "assetTargetFallback": true,
+          "warn": true,
+          "downloadDependencies": [
+            {
+              "name": "Microsoft.AspNetCore.App.Runtime.osx-arm64",
+              "version": "[9.0.23, 9.0.23]"
+            },
+            {
+              "name": "Microsoft.NETCore.App.Runtime.osx-arm64",
+              "version": "[9.0.23, 9.0.23]"
+            },
+            {
+              "name": "runtime.osx-arm64.Microsoft.DotNet.ILCompiler",
+              "version": "[9.0.23, 9.0.23]"
+            }
+          ],
+          "frameworkReferences": {
+            "Microsoft.NETCore.App": {
+              "privateAssets": "all"
+            }
+          },
+          "runtimeIdentifierGraphPath": "/Users/mohammednisam/.gemini/users/user3/.dotnet/sdk/9.0.321/PortableRuntimeIdentifierGraph.json"
+        }
+      },
+      "runtimes": {
+        "osx-arm64": {
+          "#import": []
+        }
+      }
+    }
+  }
+}

@@ -21,15 +21,18 @@ jobs:
         id: rust
         with:
           targets: x86_64-apple-darwin,aarch64-apple-darwin
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
       - uses: Swatinem/rust-cache@v2
         with:
           key: master-macos-universal-${{ env.ENGINE_PROFILE }}-${{ steps.rust.outputs.cachekey }}
           cache-targets: true
-      - name: Build both macOS architectures and pre-built DMG template
+      - name: Build both macOS architectures, Cavern NativeAOT sidecars, and pre-built DMG template
         run: |
           cargo build --release --bin void --no-default-features --features "$ENGINE_PROFILE" --target x86_64-apple-darwin
           cargo build --release --bin void --no-default-features --features "$ENGINE_PROFILE" --target aarch64-apple-darwin
-          mkdir -p dist
+          mkdir -p dist output
           cp target/x86_64-apple-darwin/release/void "dist/void-engine-${ENGINE_PROFILE}-macos-x86_64"
           cp target/aarch64-apple-darwin/release/void "dist/void-engine-${ENGINE_PROFILE}-macos-aarch64"
           lipo -create -output "dist/void-engine-${ENGINE_PROFILE}-macos-universal" \
@@ -41,12 +44,18 @@ jobs:
           lipo -info "dist/void-engine-${ENGINE_PROFILE}-macos-universal"
           chmod +x "dist/void-engine-${ENGINE_PROFILE}-macos-universal"
           bash scripts/build-macos-template-dmg.sh "dist/void-engine-${ENGINE_PROFILE}-macos-universal" "dist/void-engine-${ENGINE_PROFILE}-macos-template.dmg"
-          mkdir -p output
           cp dist/void-engine-${ENGINE_PROFILE}-macos-* output/
+          dotnet publish sidecars/cavern-sidecar/CavernSidecar.csproj -c Release -r osx-arm64 -o dist/cavern-arm64
+          dotnet publish sidecars/cavern-sidecar/CavernSidecar.csproj -c Release -r osx-x64 -o dist/cavern-x64
+          cp dist/cavern-arm64/cavern-sidecar output/cavern-aarch64-apple-darwin
+          cp dist/cavern-x64/cavern-sidecar output/cavern-x86_64-apple-darwin
+          chmod +x output/cavern-aarch64-apple-darwin output/cavern-x86_64-apple-darwin
       - uses: actions/upload-artifact@v7
         with:
           name: master-${{ env.ENGINE_PROFILE }}-macos
-          path: output/void-engine-${{ env.ENGINE_PROFILE }}-macos-*
+          path: |
+            output/void-engine-${{ env.ENGINE_PROFILE }}-macos-*
+            output/cavern-*-apple-darwin
           if-no-files-found: error
 
   master-windows:
@@ -57,23 +66,29 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@v1
       - uses: dtolnay/rust-toolchain@stable
         id: rust
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
       - uses: Swatinem/rust-cache@v2
         with:
           key: master-windows-x64-${{ env.ENGINE_PROFILE }}-${{ steps.rust.outputs.cachekey }}
           cache-targets: true
-      - name: Build Windows master binary and pre-compiled template MSI
+      - name: Build Windows master binary, Cavern NativeAOT sidecar, and pre-compiled template MSI
         shell: pwsh
         run: |
           cargo build --release --bin void --no-default-features --features $env:ENGINE_PROFILE
           New-Item -ItemType Directory -Force output | Out-Null
           Copy-Item target/release/void.exe "output/void-engine-$env:ENGINE_PROFILE-windows-x86_64.exe"
           ./scripts/build-windows-template-msi.ps1 -MasterExe "output/void-engine-$env:ENGINE_PROFILE-windows-x86_64.exe" -OutputMsi "output/void-engine-$env:ENGINE_PROFILE-windows-template.msi"
+          dotnet publish sidecars/cavern-sidecar/CavernSidecar.csproj -c Release -r win-x64 -o dist/cavern-win-x64
+          Copy-Item dist/cavern-win-x64/cavern-sidecar.exe "output/cavern-x86_64-pc-windows-msvc.exe"
       - uses: actions/upload-artifact@v7
         with:
           name: master-${{ env.ENGINE_PROFILE }}-windows
           path: |
             output/void-engine-${{ env.ENGINE_PROFILE }}-windows-x86_64.exe
             output/void-engine-${{ env.ENGINE_PROFILE }}-windows-template.msi
+            output/cavern-x86_64-pc-windows-msvc.exe
           if-no-files-found: error
 
   master-linux:
@@ -188,6 +203,9 @@ jobs:
           test -f "master-assets/void-engine-${profile}-macos-template.dmg"
           test -f "master-assets/void-engine-${profile}-windows-x86_64.exe"
           test -f "master-assets/void-engine-${profile}-windows-template.msi"
+          test -f "master-assets/cavern-aarch64-apple-darwin"
+          test -f "master-assets/cavern-x86_64-apple-darwin"
+          test -f "master-assets/cavern-x86_64-pc-windows-msvc.exe"
           test -f "master-assets/void-engine-${profile}-linux-x86_64"
           test -f "master-assets/void-engine-${profile}-android-template.apk"
           tag="engine-master-${profile}-${GITHUB_SHA:0:12}-${GITHUB_RUN_ID}"

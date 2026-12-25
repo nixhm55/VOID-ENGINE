@@ -1,0 +1,268 @@
+use super::{
+    audio::{
+        dsp::EqBandSpec,
+        metadata,
+        sidecar::AtmosRenderMode,
+        AudioEngine, EngineCommand,
+    },
+    UserEvent,
+};
+use serde_json::{json, Value};
+use std::{collections::HashMap, sync::OnceLock};
+use tao::event_loop::EventLoopProxy;
+
+static ALLOWED_HOST: OnceLock<Option<String>> = OnceLock::new();
+
+pub(crate) fn set_allowed_host(host: Option<String>) {
+    let _ = ALLOWED_HOST.set(host.map(|h| h.to_ascii_lowercase()));
+}
+
+pub(crate) fn shutdown() {
+    AudioEngine::global().shutdown();
+}
+
+fn verify_origin(origin: &str) -> Result<(), (String, &'static str)> {
+    let Some(expected) = ALLOWED_HOST.get().and_then(|o| o.as_deref()) else {
+        // Local void:// or localhost mode (no remote host pinned)
+        return Ok(());
+    };
+    let parsed = origin
+        .parse::<wry::http::Uri>()
+        .map_err(|_| ("Invalid origin for native audio.".to_string(), "SecurityError"))?;
+    let host = parsed
+        .host()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if host == expected || host == "localhost" || host == "127.0.0.1" {
+        Ok(())
+    } else {
+        Err((
+            "Native audio access is restricted to the configured app origin.".to_string(),
+            "SecurityError",
+        ))
+    }
+}
+
+pub(crate) fn handle(
+    origin: &str,
+    method: &str,
+    args: &Value,
+    proxy: &EventLoopProxy<UserEvent>,
+) -> Result<Value, (String, &'static str)> {
+    verify_origin(origin)?;
+    let engine = AudioEngine::global();
+
+    match method {
+        "audio.play" => {
+            let source = args
+                .get("source")
+                .or_else(|| args.get("url"))
+                .or_else(|| args.get("path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    (
+                        "audio.play requires a non-empty 'source' URL or file path.".to_string(),
+                        "TypeError",
+                    )
+                })?
+                .to_string();
+
+            let mut headers = HashMap::new();
+            if let Some(obj) = args.get("headers").and_then(Value::as_object) {
+                for (k, v) in obj {
+                    if let Some(val) = v.as_str() {
+                        headers.insert(k.clone(), val.to_string());
+                    }
+                }
+            }
+            let start_sec = args
+                .get("startSec")
+                .or_else(|| args.get("positionSec"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0)
+                .max(0.0);
+
+            engine
+                .send(EngineCommand::Play {
+                    origin: origin.to_string(),
+                    source,
+                    headers,
+                    start_sec,
+                    proxy: proxy.clone(),
+                })
+                .map_err(|e| (e, "InvalidStateError"))?;
+
+            Ok(json!({ "ok": true }))
+        }
+        "audio.pause" => {
+            engine
+                .send(EngineCommand::Pause)
+                .map_err(|e| (e, "InvalidStateError"))?;
+            Ok(json!({ "ok": true }))
+        }
+        "audio.resume" => {
+            engine
+                .send(EngineCommand::Resume)
+                .map_err(|e| (e, "InvalidStateError"))?;
+            Ok(json!({ "ok": true }))
+        }
+        "audio.stop" => {
+            engine
+                .send(EngineCommand::Stop)
+                .map_err(|e| (e, "InvalidStateError"))?;
+            Ok(json!({ "ok": true }))
+        }
+        "audio.seek" => {
+            let sec = args
+                .get("positionSec")
+                .or_else(|| args.get("seconds"))
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .ok_or_else(|| {
+                    (
+                        "audio.seek requires a non-negative finite 'positionSec'.".to_string(),
+                        "TypeError",
+                    )
+                })?;
+            engine
+                .send(EngineCommand::Seek(sec))
+                .map_err(|e| (e, "InvalidStateError"))?;
+            Ok(json!({ "ok": true }))
+        }
+        "audio.setVolume" => {
+            let vol = args
+                .get("volume")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| {
+                    (
+                        "audio.setVolume requires a numeric 'volume' (0.0 to 1.0).".to_string(),
+                        "TypeError",
+                    )
+                })?;
+            engine
+                .send(EngineCommand::SetVolume(vol as f32))
+                .map_err(|e| (e, "InvalidStateError"))?;
+            Ok(json!({ "ok": true }))
+        }
+        "audio.setEq" => {
+            let bands_val = args
+                .get("bands")
+                .cloned()
+                .unwrap_or_else(|| Value::Array(Vec::new()));
+            let bands: Vec<EqBandSpec> = serde_json::from_value(bands_val).map_err(|e| {
+                (
+                    format!("Invalid EQ bands payload: {e}"),
+                    "TypeError",
+                )
+            })?;
+            engine
+                .send(EngineCommand::SetEq(bands))
+                .map_err(|e| (e, "InvalidStateError"))?;
+            Ok(json!({ "ok": true }))
+        }
+        "audio.setLoudnessNorm" => {
+            let enabled = args
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let target_lufs = args
+                .get("targetLufs")
+                .and_then(Value::as_f64)
+                .unwrap_or(-14.0) as f32;
+            engine
+                .send(EngineCommand::SetLoudnessNorm {
+                    enabled,
+                    target_lufs,
+                })
+                .map_err(|e| (e, "InvalidStateError"))?;
+            Ok(json!({ "ok": true }))
+        }
+        "audio.setLimiter" => {
+            let enabled = args
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            engine
+                .send(EngineCommand::SetLimiter(enabled))
+                .map_err(|e| (e, "InvalidStateError"))?;
+            Ok(json!({ "ok": true }))
+        }
+        "audio.setAtmosMode" => {
+            let mode_str = args
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("binaural");
+            let mode = AtmosRenderMode::from_str(mode_str);
+            engine
+                .send(EngineCommand::SetAtmosMode(mode))
+                .map_err(|e| (e, "InvalidStateError"))?;
+            Ok(json!({ "ok": true, "mode": mode.as_str() }))
+        }
+        "audio.setBitPerfect" => {
+            let enabled = args
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            engine
+                .send(EngineCommand::SetBitPerfect(enabled))
+                .map_err(|e| (e, "InvalidStateError"))?;
+            Ok(json!({ "ok": true }))
+        }
+        "audio.listOutputDevices" => {
+            let devices = engine.list_output_devices();
+            serde_json::to_value(devices)
+                .map_err(|e| (format!("Failed to serialize devices: {e}"), "OperationError"))
+        }
+        "audio.selectOutputDevice" => {
+            let device_id = args
+                .get("deviceId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "default")
+                .map(ToOwned::to_owned);
+            engine
+                .send(EngineCommand::SelectOutputDevice(device_id))
+                .map_err(|e| (e, "InvalidStateError"))?;
+            Ok(json!({ "ok": true }))
+        }
+        "audio.probeMetadata" => {
+            let source = args
+                .get("source")
+                .or_else(|| args.get("url"))
+                .or_else(|| args.get("path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    (
+                        "audio.probeMetadata requires a 'source' URL or path.".to_string(),
+                        "TypeError",
+                    )
+                })?;
+            let mut headers = HashMap::new();
+            if let Some(obj) = args.get("headers").and_then(Value::as_object) {
+                for (k, v) in obj {
+                    if let Some(val) = v.as_str() {
+                        headers.insert(k.clone(), val.to_string());
+                    }
+                }
+            }
+            let meta = metadata::probe_metadata(source, headers)
+                .map_err(|e| (format!("Metadata probe failed: {e}"), "OperationError"))?;
+            serde_json::to_value(meta)
+                .map_err(|e| (format!("Failed to serialize metadata: {e}"), "OperationError"))
+        }
+        "audio.getState" => {
+            let snap = engine.snapshot();
+            serde_json::to_value(snap)
+                .map_err(|e| (format!("Failed to serialize engine state: {e}"), "OperationError"))
+        }
+        _ => Err((
+            format!("Unknown audio IPC method: {method}"),
+            "NotSupportedError",
+        )),
+    }
+}

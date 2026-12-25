@@ -1,0 +1,546 @@
+use std::{
+    env,
+    io::{self, Read, Write},
+    path::PathBuf,
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
+};
+
+/// Auto-terminate idle `cavern-sidecar` after 4 minutes of Atmos inactivity
+/// so memory & CPU drop back to 0 when Atmos is not actively used.
+const IDLE_SLEEP_TIMEOUT: Duration = Duration::from_secs(240);
+const MAX_SPAWN_RETRIES: usize = 2;
+
+const CMD_OPEN_PATH: u8 = 0x01;
+const CMD_OPEN_CHUNK_START: u8 = 0x02;
+const CMD_OPEN_CHUNK_DATA: u8 = 0x03;
+const CMD_OPEN_CHUNK_END: u8 = 0x04;
+const CMD_SEEK: u8 = 0x05;
+const CMD_SET_MODE: u8 = 0x06;
+const CMD_READ_FRAMES: u8 = 0x07;
+const CMD_STOP: u8 = 0x08;
+const CMD_PING: u8 = 0x09;
+const CMD_SHUTDOWN: u8 = 0x0A;
+
+const RESP_METADATA: u8 = 0x81;
+const RESP_PCM: u8 = 0x82;
+const RESP_EOF: u8 = 0x83;
+const RESP_ERROR: u8 = 0x84;
+const RESP_PONG: u8 = 0x85;
+const RESP_OK: u8 = 0x86;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AtmosRenderMode {
+    Binaural = 0,
+    Speaker = 1,
+    Stereo = 2,
+}
+
+impl AtmosRenderMode {
+    pub(crate) fn from_str(value: &str) -> Self {
+        match value.to_ascii_lowercase().as_str() {
+            "speaker" | "speakers" => Self::Speaker,
+            "stereo" | "downmix" => Self::Stereo,
+            _ => Self::Binaural,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Binaural => "binaural",
+            Self::Speaker => "speaker",
+            Self::Stereo => "stereo",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AtmosMetadata {
+    pub(crate) sample_rate: u32,
+    pub(crate) channels: u16,
+    pub(crate) has_objects: bool,
+    pub(crate) object_count: u16,
+    pub(crate) total_samples: i64,
+}
+
+struct LiveProcess {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: ChildStdout,
+}
+
+impl LiveProcess {
+    fn send_frame(&mut self, opcode: u8, payload: &[u8]) -> io::Result<()> {
+        let mut hdr = [0u8; 5];
+        hdr[0] = opcode;
+        hdr[1..5].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        self.stdin.write_all(&hdr)?;
+        if !payload.is_empty() {
+            self.stdin.write_all(payload)?;
+        }
+        self.stdin.flush()
+    }
+
+    fn recv_frame(&mut self) -> io::Result<(u8, Vec<u8>)> {
+        let mut hdr = [0u8; 5];
+        self.stdout.read_exact(&mut hdr)?;
+        let opcode = hdr[0];
+        let len = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        if len > 16 * 1024 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Sidecar frame too large: {len} bytes"),
+            ));
+        }
+        let mut payload = vec![0u8; len];
+        if len > 0 {
+            self.stdout.read_exact(&mut payload)?;
+        }
+        Ok((opcode, payload))
+    }
+
+    fn kill_and_reap(mut self) {
+        let _ = self.send_frame(CMD_SHUTDOWN, &[]);
+        // Give the sidecar a brief moment to exit cleanly, then force-kill + reap.
+        for _ in 0..10 {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct SupervisorState {
+    proc: Option<LiveProcess>,
+    last_activity: Instant,
+    mode: AtmosRenderMode,
+    lfe_gain: f32,
+    dialnorm_gain: f32,
+    active_stream: bool,
+    reaper_started: bool,
+}
+
+impl Default for SupervisorState {
+    fn default() -> Self {
+        Self {
+            proc: None,
+            last_activity: Instant::now(),
+            mode: AtmosRenderMode::Binaural,
+            lfe_gain: 1.0,
+            dialnorm_gain: 1.0,
+            active_stream: false,
+            reaper_started: false,
+        }
+    }
+}
+
+/// Global lazy-spawn + 4-minute auto-sleep supervisor for `cavern-sidecar`.
+pub(crate) struct CavernSupervisor {
+    state: Arc<Mutex<SupervisorState>>,
+}
+
+static GLOBAL_SUPERVISOR: OnceLock<CavernSupervisor> = OnceLock::new();
+
+impl CavernSupervisor {
+    pub(crate) fn global() -> &'static Self {
+        GLOBAL_SUPERVISOR.get_or_init(|| Self {
+            state: Arc::new(Mutex::new(SupervisorState::default())),
+        })
+    }
+
+    /// Resolves the platform-specific `cavern` sidecar binary adjacent to the
+    /// running VOID executable (or via `VOID_CAVERN_SIDECAR` override for tests).
+    pub(crate) fn resolve_binary_path() -> Option<PathBuf> {
+        if let Ok(override_path) = env::var("VOID_CAVERN_SIDECAR") {
+            let p = PathBuf::from(override_path);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+
+        let target_name = sidecar_binary_name();
+        let exe = env::current_exe().ok()?;
+        let exe_dir = exe.parent()?;
+
+        let candidates = [
+            exe_dir.join(target_name),
+            exe_dir.join("cavern-sidecar"),
+            exe_dir.join("cavern-sidecar.exe"),
+            exe_dir.join("../Helpers").join(target_name),
+            exe_dir.join("../Resources").join(target_name),
+        ];
+
+        candidates.into_iter().find(|p| p.is_file())
+    }
+
+    pub(crate) fn set_mode(
+        &self,
+        mode: AtmosRenderMode,
+        lfe_gain: f32,
+        dialnorm_gain: f32,
+    ) -> io::Result<()> {
+        let mut st = self.state.lock().unwrap();
+        st.mode = mode;
+        st.lfe_gain = lfe_gain;
+        st.dialnorm_gain = dialnorm_gain;
+        st.last_activity = Instant::now();
+        if let Some(proc) = st.proc.as_mut() {
+            send_mode_frame(proc, mode, lfe_gain, dialnorm_gain)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn open_path(&self, path: &str) -> io::Result<AtmosMetadata> {
+        let mut last_err = None;
+        for _ in 0..=MAX_SPAWN_RETRIES {
+            let mut st = self.state.lock().unwrap();
+            ensure_spawned(&mut st, &self.state)?;
+            st.last_activity = Instant::now();
+            let proc = st.proc.as_mut().unwrap();
+            match proc
+                .send_frame(CMD_OPEN_PATH, path.as_bytes())
+                .and_then(|_| proc.recv_frame())
+            {
+                Ok((RESP_METADATA, payload)) => {
+                    st.active_stream = true;
+                    return parse_metadata(&payload);
+                }
+                Ok((RESP_ERROR, msg)) => {
+                    return Err(io::Error::other(
+                        String::from_utf8_lossy(&msg).into_owned(),
+                    ));
+                }
+                Ok((other, _)) => {
+                    last_err = Some(io::Error::other(format!(
+                        "Unexpected sidecar response 0x{other:02X}"
+                    )));
+                    if let Some(dead) = st.proc.take() {
+                        dead.kill_and_reap();
+                    }
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    if let Some(dead) = st.proc.take() {
+                        dead.kill_and_reap();
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| io::Error::other("Could not open Atmos stream in sidecar")))
+    }
+
+    pub(crate) fn open_stream_chunks<R: Read>(
+        &self,
+        reader: &mut R,
+        expected_len: i64,
+    ) -> io::Result<AtmosMetadata> {
+        let mut st = self.state.lock().unwrap();
+        ensure_spawned(&mut st, &self.state)?;
+        st.last_activity = Instant::now();
+        let proc = st.proc.as_mut().unwrap();
+
+        proc.send_frame(CMD_OPEN_CHUNK_START, &expected_len.to_le_bytes())?;
+        expect_ok(proc)?;
+
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            proc.send_frame(CMD_OPEN_CHUNK_DATA, &buf[..n])?;
+            expect_ok(proc)?;
+        }
+
+        proc.send_frame(CMD_OPEN_CHUNK_END, &[])?;
+        match proc.recv_frame()? {
+            (RESP_METADATA, payload) => {
+                st.active_stream = true;
+                parse_metadata(&payload)
+            }
+            (RESP_ERROR, msg) => Err(io::Error::other(
+                String::from_utf8_lossy(&msg).into_owned(),
+            )),
+            (other, _) => Err(io::Error::other(format!(
+                "Unexpected sidecar response 0x{other:02X}"
+            ))),
+        }
+    }
+
+    pub(crate) fn read_pcm_frames(&self, max_frames: u32, out: &mut Vec<f32>) -> io::Result<bool> {
+        let mut st = self.state.lock().unwrap();
+        st.last_activity = Instant::now();
+        let Some(proc) = st.proc.as_mut() else {
+            return Ok(false);
+        };
+        proc.send_frame(CMD_READ_FRAMES, &max_frames.to_le_bytes())?;
+        match proc.recv_frame()? {
+            (RESP_PCM, bytes) => {
+                out.clear();
+                out.reserve(bytes.len() / 4);
+                for chunk in bytes.chunks_exact(4) {
+                    out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                }
+                Ok(true)
+            }
+            (RESP_EOF, _) => {
+                st.active_stream = false;
+                out.clear();
+                Ok(false)
+            }
+            (RESP_ERROR, msg) => {
+                st.active_stream = false;
+                Err(io::Error::other(
+                    String::from_utf8_lossy(&msg).into_owned(),
+                ))
+            }
+            (other, _) => Err(io::Error::other(format!(
+                "Unexpected sidecar frame 0x{other:02X}"
+            ))),
+        }
+    }
+
+    pub(crate) fn seek(&self, sample_pos: i64) -> io::Result<()> {
+        let mut st = self.state.lock().unwrap();
+        st.last_activity = Instant::now();
+        let Some(proc) = st.proc.as_mut() else {
+            return Ok(());
+        };
+        proc.send_frame(CMD_SEEK, &sample_pos.to_le_bytes())?;
+        expect_ok(proc)
+    }
+
+    pub(crate) fn stop_stream(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.active_stream = false;
+            st.last_activity = Instant::now();
+            if let Some(proc) = st.proc.as_mut() {
+                if proc.send_frame(CMD_STOP, &[]).is_err() || expect_ok(proc).is_err() {
+                    if let Some(dead) = st.proc.take() {
+                        dead.kill_and_reap();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Immediately shuts down and reaps any running `cavern-sidecar` child.
+    pub(crate) fn shutdown(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.active_stream = false;
+            if let Some(proc) = st.proc.take() {
+                proc.kill_and_reap();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_running(&self) -> bool {
+        self.state.lock().map(|s| s.proc.is_some()).unwrap_or(false)
+    }
+}
+
+impl Drop for CavernSupervisor {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn ensure_spawned(
+    st: &mut SupervisorState,
+    shared: &Arc<Mutex<SupervisorState>>,
+) -> io::Result<()> {
+    if let Some(proc) = st.proc.as_mut() {
+        if proc.child.try_wait()?.is_none() {
+            return Ok(());
+        }
+        if let Some(dead) = st.proc.take() {
+            dead.kill_and_reap();
+        }
+    }
+
+    let bin = CavernSupervisor::resolve_binary_path().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "Dolby Atmos sidecar binary (cavern) was not found beside the application executable.",
+        )
+    })?;
+
+    let mut cmd = Command::new(&bin);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        // Low-RAM .NET GC guardrails (also safe no-ops for NativeAOT).
+        .env("DOTNET_gcServer", "0")
+        .env("DOTNET_GCHeapHardLimit", "0x4000000"); // 64 MiB cap
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd.spawn()?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("Failed to open sidecar stdin"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("Failed to open sidecar stdout"))?;
+
+    let mut live = LiveProcess {
+        child,
+        stdin,
+        stdout,
+    };
+
+    // Handshake PING + push current spatial mode.
+    live.send_frame(CMD_PING, &[])?;
+    let (op, _) = live.recv_frame()?;
+    if op != RESP_PONG {
+        live.kill_and_reap();
+        return Err(io::Error::other("Sidecar failed PING handshake"));
+    }
+    send_mode_frame(&mut live, st.mode, st.lfe_gain, st.dialnorm_gain)?;
+
+    st.proc = Some(live);
+    st.last_activity = Instant::now();
+
+    if !st.reaper_started {
+        st.reaper_started = true;
+        let weak = Arc::downgrade(shared);
+        let _ = std::thread::Builder::new()
+            .name("void-cavern-reaper".into())
+            .spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(15));
+                let Some(arc) = weak.upgrade() else {
+                    break;
+                };
+                if let Ok(mut guard) = arc.lock() {
+                    if !guard.active_stream
+                        && guard.proc.is_some()
+                        && guard.last_activity.elapsed() >= IDLE_SLEEP_TIMEOUT
+                    {
+                        if let Some(idle_proc) = guard.proc.take() {
+                            idle_proc.kill_and_reap();
+                        }
+                    }
+                };
+            });
+    }
+
+    Ok(())
+}
+
+fn send_mode_frame(
+    proc: &mut LiveProcess,
+    mode: AtmosRenderMode,
+    lfe_gain: f32,
+    dialnorm_gain: f32,
+) -> io::Result<()> {
+    let mut payload = [0u8; 9];
+    payload[0] = mode as u8;
+    payload[1..5].copy_from_slice(&lfe_gain.to_le_bytes());
+    payload[5..9].copy_from_slice(&dialnorm_gain.to_le_bytes());
+    proc.send_frame(CMD_SET_MODE, &payload)?;
+    expect_ok(proc)
+}
+
+fn expect_ok(proc: &mut LiveProcess) -> io::Result<()> {
+    match proc.recv_frame()? {
+        (RESP_OK, _) => Ok(()),
+        (RESP_ERROR, msg) => Err(io::Error::other(
+            String::from_utf8_lossy(&msg).into_owned(),
+        )),
+        (other, _) => Err(io::Error::other(format!(
+            "Unexpected sidecar response 0x{other:02X}"
+        ))),
+    }
+}
+
+fn parse_metadata(payload: &[u8]) -> io::Result<AtmosMetadata> {
+    if payload.len() < 17 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Sidecar metadata frame truncated",
+        ));
+    }
+    Ok(AtmosMetadata {
+        sample_rate: u32::from_le_bytes(payload[0..4].try_into().unwrap()),
+        channels: u16::from_le_bytes(payload[4..6].try_into().unwrap()),
+        has_objects: payload[6] != 0,
+        object_count: u16::from_le_bytes(payload[7..9].try_into().unwrap()),
+        total_samples: i64::from_le_bytes(payload[9..17].try_into().unwrap()),
+    })
+}
+
+fn sidecar_binary_name() -> &'static str {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        "cavern-aarch64-apple-darwin"
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        "cavern-x86_64-apple-darwin"
+    }
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        "cavern-x86_64-pc-windows-msvc.exe"
+    }
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "x86_64")
+    )))]
+    {
+        "cavern-sidecar"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supervisor_starts_lazy_and_shuts_down_cleanly() {
+        let sup = CavernSupervisor::global();
+        // Lazy invariant: never spawned until Atmos is actually requested.
+        assert!(!sup.is_running());
+
+        // When a compiled cavern-sidecar binary and sample .m4a are provided,
+        // verify full lazy-spawn -> decode -> mode switch -> clean reap.
+        if let (Ok(_), true) = (
+            env::var("VOID_CAVERN_SIDECAR"),
+            std::path::Path::new("/tmp/test_atmos.m4a").is_file(),
+        ) {
+            let meta = sup
+                .open_path("/tmp/test_atmos.m4a")
+                .expect("sidecar should open Atmos .m4a");
+            assert_eq!(meta.sample_rate, 48_000);
+            assert_eq!(meta.channels, 2);
+            assert!(sup.is_running());
+
+            let mut pcm = Vec::new();
+            let got = sup
+                .read_pcm_frames(4096, &mut pcm)
+                .expect("sidecar should return PCM");
+            assert!(got && !pcm.is_empty());
+            let peak = pcm.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+            assert!(peak > 0.01, "expected audible Atmos PCM, got peak={peak}");
+
+            sup.set_mode(AtmosRenderMode::Speaker, 1.0, 1.0)
+                .expect("mode switch should succeed");
+            sup.stop_stream();
+        }
+
+        sup.shutdown();
+        assert!(!sup.is_running());
+    }
+}

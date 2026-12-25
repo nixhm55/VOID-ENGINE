@@ -19,6 +19,19 @@ if (process.env.MASTER_TEMPLATE_MSI_ASSET && process.env.MASTER_TEMPLATE_MSI_OUT
   ]);
 }
 
+if (process.env.MASTER_SIDECAR_ASSET && process.env.MASTER_SIDECAR_OUTPUT) {
+  tasks.push([
+    `Download Windows audio sidecar (${process.env.MASTER_SIDECAR_ASSET})`,
+    'scripts/download-master-binary.mjs',
+    {
+      ...process.env,
+      MASTER_BINARY_ASSET: process.env.MASTER_SIDECAR_ASSET,
+      MASTER_BINARY_OUTPUT: process.env.MASTER_SIDECAR_OUTPUT,
+    },
+    false,
+  ]);
+}
+
 const results = await Promise.all(tasks.map(([label, script, env, optional]) => new Promise((resolve) => {
   const child = spawn(process.execPath, [script], {
     cwd: process.cwd(),

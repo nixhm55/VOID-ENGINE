@@ -1,0 +1,60 @@
+{
+  "runtimeTarget": {
+    "name": ".NETCoreApp,Version=v9.0",
+    "signature": ""
+  },
+  "compilationOptions": {},
+  "targets": {
+    ".NETCoreApp,Version=v9.0": {
+      "cavern-sidecar/1.0.0": {
+        "dependencies": {
+          "Cavern": "2.1.0",
+          "Cavern.Format": "2.1.0"
+        },
+        "runtime": {
+          "cavern-sidecar.dll": {}
+        }
+      },
+      "Cavern/2.1.0": {
+        "runtime": {
+          "lib/netstandard2.1/Cavern.dll": {
+            "assemblyVersion": "0.0.0.0",
+            "fileVersion": "0.0.0.0"
+          }
+        }
+      },
+      "Cavern.Format/2.1.0": {
+        "dependencies": {
+          "Cavern": "2.1.0"
+        },
+        "runtime": {
+          "lib/netstandard2.1/Cavern.Format.dll": {
+            "assemblyVersion": "0.0.0.0",
+            "fileVersion": "0.0.0.0"
+          }
+        }
+      }
+    }
+  },
+  "libraries": {
+    "cavern-sidecar/1.0.0": {
+      "type": "project",
+      "serviceable": false,
+      "sha512": ""
+    },
+    "Cavern/2.1.0": {
+      "type": "package",
+      "serviceable": true,
+      "sha512": "sha512-SLBwo8AQ84uqmBJK0BatX81iqueR20XN8h4BSrkFU2bcs8+QW2gphnbdSOBFCbUFHPnjYSXx/xfpVS2RpxIp7A==",
+      "path": "cavern/2.1.0",
+      "hashPath": "cavern.2.1.0.nupkg.sha512"
+    },
+    "Cavern.Format/2.1.0": {
+      "type": "package",
+      "serviceable": true,
+      "sha512": "sha512-HU19X0wSB/7VQb6kv9n1Ov0SSf3bp9hHJ+fjcnQAp4Im4rQq0tAWJloR0DipPr199uHDPhZxnNqj7qTRvTh+Xg==",
+      "path": "cavern.format/2.1.0",
+      "hashPath": "cavern.format.2.1.0.nupkg.sha512"
+    }
+  }
+}

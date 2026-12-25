@@ -1,0 +1,16 @@
+/Users/mohammednisam/Works/vs/MAIN/TOOL/VOID/sidecars/cavern-sidecar/bin/Release/net9.0/cavern-sidecar
+/Users/mohammednisam/Works/vs/MAIN/TOOL/VOID/sidecars/cavern-sidecar/bin/Release/net9.0/cavern-sidecar.deps.json
+/Users/mohammednisam/Works/vs/MAIN/TOOL/VOID/sidecars/cavern-sidecar/bin/Release/net9.0/cavern-sidecar.runtimeconfig.json
+/Users/mohammednisam/Works/vs/MAIN/TOOL/VOID/sidecars/cavern-sidecar/bin/Release/net9.0/cavern-sidecar.dll
+/Users/mohammednisam/Works/vs/MAIN/TOOL/VOID/sidecars/cavern-sidecar/bin/Release/net9.0/Cavern.dll
+/Users/mohammednisam/Works/vs/MAIN/TOOL/VOID/sidecars/cavern-sidecar/bin/Release/net9.0/Cavern.Format.dll
+/Users/mohammednisam/Works/vs/MAIN/TOOL/VOID/sidecars/cavern-sidecar/obj/Release/net9.0/CavernSidecar.csproj.AssemblyReference.cache
+/Users/mohammednisam/Works/vs/MAIN/TOOL/VOID/sidecars/cavern-sidecar/obj/Release/net9.0/CavernSidecar.GeneratedMSBuildEditorConfig.editorconfig
+/Users/mohammednisam/Works/vs/MAIN/TOOL/VOID/sidecars/cavern-sidecar/obj/Release/net9.0/CavernSidecar.AssemblyInfoInputs.cache
+/Users/mohammednisam/Works/vs/MAIN/TOOL/VOID/sidecars/cavern-sidecar/obj/Release/net9.0/CavernSidecar.AssemblyInfo.cs
+/Users/mohammednisam/Works/vs/MAIN/TOOL/VOID/sidecars/cavern-sidecar/obj/Release/net9.0/CavernSidecar.csproj.CoreCompileInputs.cache
+/Users/mohammednisam/Works/vs/MAIN/TOOL/VOID/sidecars/cavern-sidecar/obj/Release/net9.0/CavernSi.BE757A36.Up2Date
+/Users/mohammednisam/Works/vs/MAIN/TOOL/VOID/sidecars/cavern-sidecar/obj/Release/net9.0/cavern-sidecar.dll
+/Users/mohammednisam/Works/vs/MAIN/TOOL/VOID/sidecars/cavern-sidecar/obj/Release/net9.0/refint/cavern-sidecar.dll
+/Users/mohammednisam/Works/vs/MAIN/TOOL/VOID/sidecars/cavern-sidecar/obj/Release/net9.0/CavernSidecar.genruntimeconfig.cache
+/Users/mohammednisam/Works/vs/MAIN/TOOL/VOID/sidecars/cavern-sidecar/obj/Release/net9.0/ref/cavern-sidecar.dll

@@ -8,6 +8,8 @@ engine_profile="${ENGINE_PROFILE:-lite}"
 binary="${MASTER_BINARY_PATH:-target/master/void}"
 template_dmg="${MASTER_TEMPLATE_DMG:-target/master/void-template.dmg}"
 entitlements="macos/void.entitlements"
+sidecar_dir="${SIDECAR_DIR:-}"
+sidecar_entitlements="macos/sidecar.entitlements"
 bg_source="branding/installer-bg.tiff"
 [[ -f "$bg_source" ]] || bg_source="branding/installer-bg.png"
 output_dir="output"
@@ -98,12 +100,37 @@ info = f"""<?xml version="1.0" encoding="UTF-8"?>
 pathlib.Path(plist_path).write_text(info, encoding="utf-8")
 PY
 printf 'APPL????' > "${contents}/PkgInfo"
-codesign --force --deep --sign - --entitlements "$entitlements" "$app_path"
+
+has_sidecars=0
+if [[ "$engine_profile" == "max" && -n "$sidecar_dir" && -d "$sidecar_dir" ]]; then
+  shopt -s nullglob
+  for sidecar_src in "${sidecar_dir}"/cavern-*; do
+    if [[ -f "$sidecar_src" ]]; then
+      sidecar_dst="${contents}/MacOS/$(basename "$sidecar_src")"
+      cp "$sidecar_src" "$sidecar_dst"
+      chmod 0755 "$sidecar_dst"
+      codesign --force --sign - --entitlements "$sidecar_entitlements" "$sidecar_dst"
+      has_sidecars=1
+    fi
+  done
+  shopt -u nullglob
+fi
+
+if [[ "$has_sidecars" -eq 1 ]]; then
+  codesign --force --sign - --entitlements "$entitlements" "${contents}/MacOS/void"
+  codesign --force --sign - --entitlements "$entitlements" "$app_path"
+else
+  codesign --force --deep --sign - --entitlements "$entitlements" "$app_path"
+fi
 
 rw_dmg="${output_dir}/${app_slug}-rw.dmg"
 final_dmg="${output_dir}/${app_slug}.dmg"
+use_template_dmg=0
+if [[ "$has_sidecars" -eq 0 && -f "$template_dmg" ]]; then
+  use_template_dmg=1
+fi
 
-if [[ -f "$template_dmg" ]]; then
+if [[ "$use_template_dmg" -eq 1 ]]; then
   cp "$template_dmg" "$rw_dmg"
 else
   ln -s /Applications "${staging}/Applications"
@@ -127,7 +154,7 @@ trap cleanup EXIT
 hdiutil attach -readwrite -noverify -noautoopen -nobrowse -mountpoint "$mount_dir" "$rw_dmg" >/dev/null
 mounted=1
 
-if [[ -f "$template_dmg" ]]; then
+if [[ "$use_template_dmg" -eq 1 ]]; then
   rm -rf "${mount_dir}/VOID.app" "${mount_dir}/void.app" "${mount_dir}/${app_bundle_name}"
   cp -R "$app_path" "${mount_dir}/${app_bundle_name}"
   ln -sfn /Applications "${mount_dir}/Applications"

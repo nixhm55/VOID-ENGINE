@@ -1,0 +1,17 @@
+{
+  "version": 2,
+  "dgSpecHash": "G+Uw3+8LsLs=",
+  "success": true,
+  "projectFilePath": "/Users/mohammednisam/Works/vs/MAIN/TOOL/VOID/sidecars/cavern-sidecar/CavernSidecar.csproj",
+  "expectedPackageFiles": [
+    "/Users/mohammednisam/.gemini/users/user3/.nuget/packages/cavern/2.1.0/cavern.2.1.0.nupkg.sha512",
+    "/Users/mohammednisam/.gemini/users/user3/.nuget/packages/cavern.format/2.1.0/cavern.format.2.1.0.nupkg.sha512",
+    "/Users/mohammednisam/.gemini/users/user3/.nuget/packages/microsoft.dotnet.ilcompiler/9.0.23/microsoft.dotnet.ilcompiler.9.0.23.nupkg.sha512",
+    "/Users/mohammednisam/.gemini/users/user3/.nuget/packages/microsoft.net.illink.tasks/9.0.23/microsoft.net.illink.tasks.9.0.23.nupkg.sha512",
+    "/Users/mohammednisam/.gemini/users/user3/.nuget/packages/runtime.osx-arm64.microsoft.dotnet.ilcompiler/9.0.23/runtime.osx-arm64.microsoft.dotnet.ilcompiler.9.0.23.nupkg.sha512",
+    "/Users/mohammednisam/.gemini/users/user3/.nuget/packages/microsoft.netcore.app.runtime.osx-arm64/9.0.23/microsoft.netcore.app.runtime.osx-arm64.9.0.23.nupkg.sha512",
+    "/Users/mohammednisam/.gemini/users/user3/.nuget/packages/microsoft.aspnetcore.app.runtime.osx-arm64/9.0.23/microsoft.aspnetcore.app.runtime.osx-arm64.9.0.23.nupkg.sha512",
+    "/Users/mohammednisam/.gemini/users/user3/.nuget/packages/runtime.osx-arm64.microsoft.dotnet.ilcompiler/9.0.23/runtime.osx-arm64.microsoft.dotnet.ilcompiler.9.0.23.nupkg.sha512"
+  ],
+  "logs": []
+}

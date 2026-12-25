@@ -7,6 +7,8 @@ version="${APP_VERSION:-1.0.0}"
 engine_profile="${ENGINE_PROFILE:-lite}"
 binary="${MASTER_BINARY_PATH:-target/master/void}"
 entitlements="macos/void.entitlements"
+sidecar_dir="${SIDECAR_DIR:-}"
+sidecar_entitlements="macos/sidecar.entitlements"
 pkg_bg="branding/pkg-bg.png"
 output_dir="output"
 staging="pkg_staging"
@@ -223,7 +225,27 @@ dist_xml = f"""<?xml version="1.0" encoding="utf-8"?>
 (staging / "distribution.xml").write_text(dist_xml, encoding="utf-8")
 PY
 
-codesign --force --deep --sign - --entitlements "$entitlements" "$app_path"
+has_sidecars=0
+if [[ "$engine_profile" == "max" && -n "$sidecar_dir" && -d "$sidecar_dir" ]]; then
+  shopt -s nullglob
+  for sidecar_src in "${sidecar_dir}"/cavern-*; do
+    if [[ -f "$sidecar_src" ]]; then
+      sidecar_dst="${contents}/MacOS/$(basename "$sidecar_src")"
+      cp "$sidecar_src" "$sidecar_dst"
+      chmod 0755 "$sidecar_dst"
+      codesign --force --sign - --entitlements "$sidecar_entitlements" "$sidecar_dst"
+      has_sidecars=1
+    fi
+  done
+  shopt -u nullglob
+fi
+
+if [[ "$has_sidecars" -eq 1 ]]; then
+  codesign --force --sign - --entitlements "$entitlements" "${contents}/MacOS/void"
+  codesign --force --sign - --entitlements "$entitlements" "$app_path"
+else
+  codesign --force --deep --sign - --entitlements "$entitlements" "$app_path"
+fi
 
 component_pkg="${staging}/component.pkg"
 final_pkg="${output_dir}/${app_slug}.pkg"

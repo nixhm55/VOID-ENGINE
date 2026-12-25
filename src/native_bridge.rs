@@ -1,17 +1,61 @@
 use serde::Deserialize;
 #[cfg(all(target_os = "macos", feature = "max"))]
 use std::collections::HashSet;
-#[cfg(all(feature = "filesystem", not(target_os = "android")))]
+#[cfg(all(any(feature = "filesystem", feature = "audio"), not(target_os = "android")))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tao::event_loop::EventLoopProxy;
 use wry::{http::Request, WebViewBuilder};
 
+#[cfg(all(feature = "audio", not(target_os = "android")))]
+mod audio;
+#[cfg(all(feature = "audio", not(target_os = "android")))]
+mod audio_bridge;
 #[cfg(all(target_os = "macos", feature = "filesystem"))]
 mod desktop_auth;
 #[cfg(all(feature = "bluetooth", not(target_os = "android")))]
 mod desktop_bluetooth;
 #[cfg(all(feature = "filesystem", not(target_os = "android")))]
 mod filesystem;
+
+#[cfg(all(feature = "audio", not(target_os = "android")))]
+const MAX_AUDIO_WORKERS: usize = 4;
+
+#[cfg(all(feature = "audio", not(target_os = "android")))]
+static AUDIO_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(all(feature = "audio", not(target_os = "android")))]
+struct AudioWorkerSlot;
+
+#[cfg(all(feature = "audio", not(target_os = "android")))]
+impl Drop for AudioWorkerSlot {
+    fn drop(&mut self) {
+        AUDIO_WORKERS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(all(feature = "audio", not(target_os = "android")))]
+fn take_audio_worker_slot() -> Option<AudioWorkerSlot> {
+    let mut current = AUDIO_WORKERS.load(Ordering::SeqCst);
+    loop {
+        if current >= MAX_AUDIO_WORKERS {
+            return None;
+        }
+        match AUDIO_WORKERS.compare_exchange(
+            current,
+            current + 1,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => return Some(AudioWorkerSlot),
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+#[cfg(all(feature = "audio", not(target_os = "android")))]
+pub(crate) fn shutdown_audio() {
+    audio_bridge::shutdown();
+}
 
 #[cfg(all(feature = "filesystem", not(target_os = "android")))]
 const MAX_FILESYSTEM_WORKERS: usize = 4;
@@ -94,7 +138,7 @@ pub(crate) enum UserEvent {
         url: String,
     },
     #[cfg(all(
-        any(feature = "bluetooth", feature = "filesystem"),
+        any(feature = "bluetooth", feature = "filesystem", feature = "audio"),
         not(target_os = "android")
     ))]
     Script {
@@ -126,7 +170,7 @@ struct IpcCall {
     #[serde(default)]
     action: Option<String>,
     #[cfg(all(
-        any(feature = "bluetooth", feature = "filesystem"),
+        any(feature = "bluetooth", feature = "filesystem", feature = "audio"),
         not(target_os = "android")
     ))]
     #[serde(default)]
@@ -225,9 +269,11 @@ pub(crate) fn configure(
     allowed_folder_host: Option<String>,
     proxy: EventLoopProxy<UserEvent>,
 ) -> WebViewBuilder {
+    #[cfg(all(feature = "audio", not(target_os = "android")))]
+    audio_bridge::set_allowed_host(allowed_folder_host.clone());
     #[cfg(all(feature = "filesystem", not(target_os = "android")))]
     filesystem::set_allowed_host(allowed_folder_host);
-    #[cfg(not(all(feature = "filesystem", not(target_os = "android"))))]
+    #[cfg(not(all(any(feature = "filesystem", feature = "audio"), not(target_os = "android"))))]
     let _ = allowed_folder_host;
     #[cfg(target_os = "macos")]
     let builder =
@@ -250,6 +296,11 @@ pub(crate) fn configure(
     let builder =
         builder.with_initialization_script(include_str!("native_bridge/filesystem-shim.js"));
     #[cfg(not(all(feature = "filesystem", not(target_os = "android"))))]
+    let builder = builder;
+    #[cfg(all(feature = "audio", not(target_os = "android")))]
+    let builder =
+        builder.with_initialization_script(include_str!("native_bridge/audio-shim.js"));
+    #[cfg(not(all(feature = "audio", not(target_os = "android"))))]
     let builder = builder;
 
     builder.with_ipc_handler(move |request: Request<String>| {
@@ -319,6 +370,51 @@ pub(crate) fn dispatch(uri: &str, body: &str, _proxy: EventLoopProxy<UserEvent>)
                 let _ = _proxy.send_event(UserEvent::Shortcut(shortcut));
             }
             return None;
+        }
+    }
+
+    #[cfg(all(feature = "audio", not(target_os = "android")))]
+    {
+        if let Ok(call) = serde_json::from_str::<IpcCall>(body) {
+            if call.method.starts_with("audio.") {
+                let Some(origin) = secure_origin(uri) else {
+                    return Some(reply_script(
+                        "__voidAudioReply",
+                        &call.id,
+                        Err((
+                            "Native audio is available only to secure website origins.".into(),
+                            "SecurityError",
+                        )),
+                    ));
+                };
+                let id = call.id;
+                let method = call.method;
+                let args = call.args;
+                let worker_proxy = _proxy.clone();
+                let Some(slot) = take_audio_worker_slot() else {
+                    return Some(reply_script(
+                        "__voidAudioReply",
+                        &id,
+                        Err((
+                            "Too many native audio requests are running concurrently.".into(),
+                            "InvalidStateError",
+                        )),
+                    ));
+                };
+                std::thread::Builder::new()
+                    .name("void-audio-ipc".into())
+                    .spawn(move || {
+                        let _slot = slot;
+                        let result = audio_bridge::handle(&origin, &method, &args, &worker_proxy);
+                        let script = reply_script("__voidAudioReply", &id, result);
+                        let _ = worker_proxy.send_event(UserEvent::Script {
+                            origin,
+                            source: script,
+                        });
+                    })
+                    .ok()?;
+                return None;
+            }
         }
     }
 
@@ -448,7 +544,7 @@ fn process_call(uri: &str, body: &str) -> Option<String> {
 #[cfg(any(
     all(
         not(target_os = "android"),
-        any(feature = "bluetooth", feature = "filesystem")
+        any(feature = "bluetooth", feature = "filesystem", feature = "audio")
     ),
     all(target_os = "macos", feature = "max")
 ))]
@@ -561,7 +657,7 @@ fn secure_origin_from_uri(uri: &wry::http::Uri) -> Option<String> {
 }
 
 #[cfg(all(
-    any(feature = "bluetooth", feature = "filesystem"),
+    any(feature = "bluetooth", feature = "filesystem", feature = "audio"),
     not(target_os = "android")
 ))]
 fn reply_script(

@@ -22,6 +22,7 @@ try {
   $upgradeCode = [Guid]::new($md5.ComputeHash([Text.Encoding]::UTF8.GetBytes($appSlug))).ToString().ToUpperInvariant()
   $exeCompGuid = [Guid]::new($md5.ComputeHash([Text.Encoding]::UTF8.GetBytes("${appSlug}:exe"))).ToString().ToUpperInvariant()
   $cfgCompGuid = [Guid]::new($md5.ComputeHash([Text.Encoding]::UTF8.GetBytes("${appSlug}:config"))).ToString().ToUpperInvariant()
+  $sidecarCompGuid = [Guid]::new($md5.ComputeHash([Text.Encoding]::UTF8.GetBytes("${appSlug}:sidecar"))).ToString().ToUpperInvariant()
 } finally {
   $md5.Dispose()
 }
@@ -64,6 +65,24 @@ try {
   $escConfig = [System.Security.SecurityElement]::Escape($configPath)
   $escIcon = [System.Security.SecurityElement]::Escape($iconPath)
 
+  $sidecarFeatureRef = ''
+  $sidecarComponentXml = ''
+  if (-not [string]::IsNullOrWhiteSpace($env:SIDECAR_BINARY_PATH) -and (Test-Path -LiteralPath $env:SIDECAR_BINARY_PATH)) {
+    $sidecarName = Split-Path -Leaf $env:SIDECAR_BINARY_PATH
+    $sidecarStagedPath = Join-Path $tempDir $sidecarName
+    Copy-Item -Force $env:SIDECAR_BINARY_PATH $sidecarStagedPath
+    $escSidecarPath = [System.Security.SecurityElement]::Escape($sidecarStagedPath)
+    $escSidecarName = [System.Security.SecurityElement]::Escape($sidecarName)
+    $sidecarFeatureRef = "`n      <ComponentRef Id=`"SidecarComponent`" />"
+    $sidecarComponentXml = @"
+
+      <Component Id="SidecarComponent" Guid="$sidecarCompGuid" Win64="yes">
+        <File Id="SidecarExeFile" Source="$escSidecarPath" Name="$escSidecarName" />
+        <RegistryValue Id="RegSidecarVal" Root="HKCU" Key="Software\VOID Engine\$escAppSlug" Name="AudioSidecar" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+"@
+  }
+
   $wxs = @"
 <?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
@@ -87,7 +106,7 @@ $wixUiVars
     </Directory>
     <Feature Id="MainFeature" Title="$escAppName" Level="1">
       <ComponentRef Id="ApplicationExeComponent" />
-      <ComponentRef Id="ApplicationConfigComponent" />
+      <ComponentRef Id="ApplicationConfigComponent" />$sidecarFeatureRef
       <ComponentRef Id="StartMenuCleanup" />
       <ComponentRef Id="DesktopShortcutComponent" />
     </Feature>
@@ -100,7 +119,7 @@ $wixUiVars
         <File Id="ApplicationConfigFile" Source="$escConfig" Name="$escAppSlug.json" />
         <RegistryValue Id="RegCfgVal" Root="HKCU" Key="Software\VOID Engine\$escAppSlug" Name="Config" Type="integer" Value="1" KeyPath="yes" />
         <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
-      </Component>
+      </Component>$sidecarComponentXml
     </DirectoryRef>
     <DirectoryRef Id="StartMenuDir">
       <Component Id="StartMenuCleanup" Guid="*" Win64="yes">

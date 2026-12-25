@@ -455,7 +455,7 @@ fn start_app(config: VoidConfig) -> wry::Result<()> {
                 }
             }
             #[cfg(all(
-                any(feature = "bluetooth", feature = "filesystem"),
+                any(feature = "bluetooth", feature = "filesystem", feature = "audio"),
                 not(target_os = "android")
             ))]
             Event::UserEvent(native_bridge::UserEvent::Script { origin, source }) => {
@@ -517,6 +517,8 @@ fn start_app(config: VoidConfig) -> wry::Result<()> {
             #[cfg(not(target_os = "android"))]
             Event::UserEvent(native_bridge::UserEvent::Shortcut(action)) => match action {
                 native_bridge::ShortcutAction::Quit | native_bridge::ShortcutAction::Close => {
+                    #[cfg(all(feature = "audio", not(target_os = "android")))]
+                    native_bridge::shutdown_audio();
                     *control_flow = ControlFlow::Exit;
                 }
                 native_bridge::ShortcutAction::Minimize => {
@@ -575,7 +577,11 @@ fn start_app(config: VoidConfig) -> wry::Result<()> {
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
-            } => *control_flow = ControlFlow::Exit,
+            } => {
+                #[cfg(all(feature = "audio", not(target_os = "android")))]
+                native_bridge::shutdown_audio();
+                *control_flow = ControlFlow::Exit;
+            }
             _ => {}
         }
     });
