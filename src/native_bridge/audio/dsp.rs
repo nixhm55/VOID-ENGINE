@@ -595,6 +595,7 @@ mod tests {
     fn resampler_preserves_pitch_and_duration_for_hires_to_48khz() {
         for (in_rate, out_rate) in [
             (88_200u32, 48_000u32),
+            (88_200u32, 96_000u32),
             (176_400u32, 48_000u32),
             (44_100u32, 48_000u32),
             (88_200u32, 44_100u32),

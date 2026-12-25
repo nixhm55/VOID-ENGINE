@@ -28,6 +28,8 @@ use tao::event_loop::EventLoopProxy;
 
 /// Throttled telemetry cadence: ~6.7 Hz (every 150 ms) while playing, 0 Hz when paused.
 const TELEMETRY_INTERVAL: Duration = Duration::from_millis(150);
+/// Interval to check for macOS/OS default output device hot-swaps while playing.
+const DEVICE_POLL_INTERVAL: Duration = Duration::from_millis(1500);
 const DECODE_CHUNK_FRAMES: usize = 2048;
 
 #[derive(Clone, Debug, Serialize)]
@@ -45,8 +47,11 @@ pub(crate) struct EngineSnapshot {
     pub(crate) played_frames: u64,
     pub(crate) volume: f32,
     pub(crate) bit_perfect: bool,
+    pub(crate) exclusive_mode: bool,
     pub(crate) atmos_mode: &'static str,
     pub(crate) output_device: Option<String>,
+    pub(crate) output_device_type: Option<String>,
+    pub(crate) output_max_sample_rate: Option<u32>,
     pub(crate) codec_badge: Option<String>,
     pub(crate) sample_rate: Option<u32>,
     pub(crate) output_sample_rate: Option<u32>,
@@ -73,8 +78,11 @@ impl Default for EngineSnapshot {
             played_frames: 0,
             volume: 1.0,
             bit_perfect: false,
+            exclusive_mode: false,
             atmos_mode: "binaural",
             output_device: None,
+            output_device_type: None,
+            output_max_sample_rate: None,
             codec_badge: None,
             sample_rate: None,
             output_sample_rate: None,
@@ -195,6 +203,7 @@ struct WorkerState {
     origin: Option<String>,
     proxy: Option<EventLoopProxy<UserEvent>>,
     last_telemetry: Instant,
+    last_device_check: Instant,
     decode_buf: Vec<f32>,
     resample_buf: Vec<f32>,
 }
@@ -232,6 +241,7 @@ fn run_worker(rx: Receiver<EngineCommand>, snapshot: Arc<Mutex<EngineSnapshot>>)
         origin: None,
         proxy: None,
         last_telemetry: Instant::now(),
+        last_device_check: Instant::now(),
         decode_buf: vec![0.0f32; DECODE_CHUNK_FRAMES * 2],
         resample_buf: Vec::with_capacity(DECODE_CHUNK_FRAMES * 4),
     };
@@ -359,6 +369,39 @@ fn run_worker(rx: Receiver<EngineCommand>, snapshot: Arc<Mutex<EngineSnapshot>>)
             std::thread::sleep(Duration::from_millis(10));
         }
 
+        // Auto-detect OS default output device hot-swaps (e.g., plugging in headphones
+        // or connecting Bluetooth) while playing on system default.
+        if st.playing
+            && st.selected_device.is_none()
+            && st.last_device_check.elapsed() >= DEVICE_POLL_INTERVAL
+        {
+            st.last_device_check = Instant::now();
+            if let (Some(info), Some(current_out)) = (&st.track_info, &st.output) {
+                if let Some(default_name) = AudioOutput::current_default_device_name() {
+                    if default_name != current_out.device_name {
+                        let target_sr = info.output_sample_rate;
+                        // Drop old output first so CoreAudio Hog Mode is released cleanly
+                        st.output = None;
+                        if let Ok(new_out) = AudioOutput::open(None, target_sr, st.bit_perfect) {
+                            st.resampler.configure(target_sr, new_out.sample_rate);
+                            st.dsp.set_sample_rate(new_out.sample_rate);
+                            st.dsp.trigger_fade_in();
+                            new_out.set_playing(true);
+                            if let Ok(mut snap) = snapshot.lock() {
+                                snap.output_device = Some(new_out.device_name.clone());
+                                snap.output_device_type = Some(new_out.device_type.clone());
+                                snap.output_max_sample_rate = Some(new_out.max_sample_rate);
+                                snap.output_sample_rate = Some(new_out.sample_rate);
+                                snap.exclusive_mode = new_out.is_exclusive_active();
+                            }
+                            st.output = Some(new_out);
+                            emit_state_change(&st, "playing");
+                        }
+                    }
+                }
+            }
+        }
+
         // Throttled ~6.7 Hz telemetry push (ONLY while actively playing).
         if st.playing && st.last_telemetry.elapsed() >= TELEMETRY_INTERVAL {
             st.last_telemetry = Instant::now();
@@ -390,9 +433,9 @@ fn handle_command(
             if let Some(prev) = st.decoder.take() {
                 prev.stop_if_atmos();
             }
-            if let Some(out) = &st.output {
-                out.set_playing(false);
-            }
+            // Drop any previous output before opening the new stream so CoreAudio
+            // Hog Mode is released cleanly prior to hardware sample-rate switching.
+            st.output = None;
             st.playing = false;
             st.eof_reached = false;
             st.origin = Some(origin);
@@ -442,9 +485,12 @@ fn handle_command(
                                 snap.codec_badge = Some(info.codec_badge.clone());
                                 snap.sample_rate = Some(info.sample_rate);
                                 snap.output_sample_rate = Some(out.sample_rate);
+                                snap.output_max_sample_rate = Some(out.max_sample_rate);
+                                snap.output_device = Some(out.device_name.clone());
+                                snap.output_device_type = Some(out.device_type.clone());
+                                snap.exclusive_mode = out.is_exclusive_active();
                                 snap.bit_depth = Some(info.bit_depth);
                                 snap.channels = Some(info.channels);
-                                snap.output_device = Some(out.device_name.clone());
                                 snap.is_dop = info.is_dop;
                                 snap.is_atmos = info.is_atmos;
                                 snap.atmos_object_count = info.atmos_object_count;
@@ -568,24 +614,35 @@ fn handle_command(
             st.bit_perfect = enabled;
             let is_dop = st.track_info.as_ref().is_some_and(|i| i.is_dop);
             st.dsp.set_bypass(enabled || is_dop);
+            let exclusive = if let Some(out) = st.output.as_mut() {
+                out.set_exclusive_requested(enabled);
+                out.is_exclusive_active()
+            } else {
+                false
+            };
             if let Ok(mut snap) = snapshot.lock() {
                 snap.bit_perfect = enabled;
+                snap.exclusive_mode = exclusive;
             }
         }
         EngineCommand::SelectOutputDevice(dev_id) => {
             st.selected_device = dev_id.clone();
             if let Some(info) = &st.track_info {
-                if let Ok(new_out) =
-                    AudioOutput::open(dev_id.as_deref(), info.output_sample_rate, st.bit_perfect)
+                let target_sr = info.output_sample_rate;
+                // Drop previous output first to release any CoreAudio Hog Mode cleanly.
+                st.output = None;
+                if let Ok(new_out) = AudioOutput::open(dev_id.as_deref(), target_sr, st.bit_perfect)
                 {
-                    st.resampler
-                        .configure(info.output_sample_rate, new_out.sample_rate);
+                    st.resampler.configure(target_sr, new_out.sample_rate);
                     st.dsp.set_sample_rate(new_out.sample_rate);
                     st.dsp.trigger_fade_in();
                     new_out.set_playing(st.playing);
                     if let Ok(mut snap) = snapshot.lock() {
                         snap.output_device = Some(new_out.device_name.clone());
+                        snap.output_device_type = Some(new_out.device_type.clone());
+                        snap.output_max_sample_rate = Some(new_out.max_sample_rate);
                         snap.output_sample_rate = Some(new_out.sample_rate);
+                        snap.exclusive_mode = new_out.is_exclusive_active();
                     }
                     st.output = Some(new_out);
                 }
@@ -613,6 +670,10 @@ fn sync_snapshot(
         snap.duration_sec = dur;
         snap.buffered_bytes = st.metrics.buffered_bytes.load(Ordering::Relaxed);
         snap.total_bytes = st.metrics.total_bytes.load(Ordering::Relaxed);
+        snap.exclusive_mode = st
+            .output
+            .as_ref()
+            .is_some_and(|o| o.is_exclusive_active());
     }
 }
 
