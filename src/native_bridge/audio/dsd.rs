@@ -865,27 +865,44 @@ mod tests {
         out
     }
 
-    fn measure_sine_snr_db(samples_mono: &[f32], sample_rate: f64, freq_hz: f64) -> f64 {
-        let n = samples_mono.len() as f64;
-        let omega = 2.0 * std::f64::consts::PI * freq_hz / sample_rate;
-        let mut re = 0.0f64;
-        let mut im = 0.0f64;
-        for (i, &s) in samples_mono.iter().enumerate() {
-            let angle = omega * i as f64;
-            re += s as f64 * angle.cos();
-            im += s as f64 * angle.sin();
+    /// Measures in-band SNR (20 Hz–20 kHz) of a 1 kHz sine wave using a 4-term
+    /// Blackman-Harris windowed DFT (-92 dB sidelobes) so out-of-band 20–44 kHz
+    /// sigma-delta transition energy does not skew the audible-band measurement.
+    fn measure_audible_sine_snr_db(samples_mono: &[f32], sample_rate: f64, freq_hz: f64) -> f64 {
+        let n = samples_mono.len().min(2048);
+        let nf = n as f64;
+        let two_pi = 2.0 * std::f64::consts::PI;
+
+        let mut windowed = Vec::with_capacity(n);
+        for (i, &s) in samples_mono[..n].iter().enumerate() {
+            let phase = two_pi * i as f64 / nf;
+            let w = 0.35875 - 0.48829 * phase.cos() + 0.14128 * (2.0 * phase).cos()
+                - 0.01168 * (3.0 * phase).cos();
+            windowed.push(s as f64 * w);
         }
-        let a = 2.0 * re / n;
-        let b = 2.0 * im / n;
+
+        let k_min = (20.0 * nf / sample_rate).ceil().max(1.0) as usize;
+        let k_max = ((20_000.0 * nf / sample_rate).floor() as usize).min(n / 2 - 1);
+        let k_sig = (freq_hz * nf / sample_rate).round() as usize;
 
         let mut sig_pow = 0.0f64;
         let mut noise_pow = 0.0f64;
-        for (i, &s) in samples_mono.iter().enumerate() {
-            let angle = omega * i as f64;
-            let fitted = a * angle.cos() + b * angle.sin();
-            let err = s as f64 - fitted;
-            sig_pow += fitted * fitted;
-            noise_pow += err * err;
+        for k in k_min..=k_max {
+            let step = two_pi * k as f64 / nf;
+            let mut re = 0.0f64;
+            let mut im = 0.0f64;
+            for (i, &x) in windowed.iter().enumerate() {
+                let angle = step * i as f64;
+                re += x * angle.cos();
+                im -= x * angle.sin();
+            }
+            let mag2 = re * re + im * im;
+            // 4-term Blackman-Harris main lobe spans ±3 bins around the fundamental
+            if k.abs_diff(k_sig) <= 3 {
+                sig_pow += mag2;
+            } else {
+                noise_pow += mag2;
+            }
         }
         10.0 * (sig_pow / noise_pow.max(1e-18)).log10()
     }
@@ -940,10 +957,10 @@ mod tests {
             // Skip initial FIR warm-up transient (~256 samples)
             assert!(left.len() > 2048, "{label}: too few decoded samples");
             let steady = &left[256..left.len() - 64];
-            let snr = measure_sine_snr_db(steady, 88_200.0, 1000.0);
+            let snr = measure_audible_sine_snr_db(steady, 88_200.0, 1000.0);
             assert!(
                 snr > 65.0,
-                "{label}: expected clean 1 kHz sine with SNR > 65 dB, got {snr:.1} dB"
+                "{label}: expected clean 1 kHz sine with audible-band SNR > 65 dB, got {snr:.1} dB"
             );
 
             let _ = std::fs::remove_file(&path);
