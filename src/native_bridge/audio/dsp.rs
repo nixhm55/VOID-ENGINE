@@ -350,8 +350,8 @@ fn design_biquad(
     }
 }
 
-/// Number of polyphase sub-phases in `StereoResampler` (linearly interpolated).
-const RESAMPLER_PHASES: usize = 64;
+/// Number of polyphase sub-phases in `StereoResampler` (linearly interpolated across 256+1 rows).
+const RESAMPLER_PHASES: usize = 256;
 
 /// Real-time band-limited Kaiser-windowed sinc stereo resampler.
 /// When `in_rate == out_rate`, operates in zero-cost bypass mode (`is_active() == false`).
@@ -660,7 +660,8 @@ mod tests {
                     peak_mag2 = mag2;
                     peak_bin = k;
                 }
-                if k.abs_diff(k_expected) <= 3 {
+                // 4-term Blackman-Harris main lobe spans ±4 bins around a fractional frequency bin
+                if k.abs_diff(k_expected) <= 4 {
                     sig_pow += mag2;
                 } else {
                     noise_pow += mag2;
