@@ -1,5 +1,5 @@
 use super::{
-    decoder::detect_eac3_atmos,
+    decoder::{detect_eac3_atmos, fixup_codec_params},
     dsd::{probe_dsd, read_dsf_id3v2_tail},
     stream::{
         is_remote_source, normalize_local_source, AudioStream, StreamSpec,
@@ -149,18 +149,22 @@ pub(crate) fn probe_metadata(
             .iter()
             .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
         {
-            let p = &track.codec_params;
-            if let Some(sr) = p.sample_rate {
+            let mut p = track.codec_params.clone();
+            let alac_cfg = fixup_codec_params(&mut p);
+            if let Some(sr) = p.sample_rate.filter(|&sr| sr >= 8_000) {
                 meta.sample_rate = sr;
             }
             if let Some(bits) = p.bits_per_sample {
                 meta.bit_depth = bits as u16;
             }
-            if let Some(ch) = p.channels {
-                meta.channels = ch.count() as u16;
+            if let Some(ch) = alac_cfg
+                .map(|c| c.channels as u16)
+                .or_else(|| p.channels.map(|c| c.count() as u16))
+            {
+                meta.channels = ch;
             }
             if let Some(frames) = p.n_frames {
-                if meta.sample_rate > 0 {
+                if meta.sample_rate >= 8_000 {
                     let secs = frames as f64 / meta.sample_rate as f64;
                     if secs.is_finite() && secs > 0.0 && secs < 86_400.0 {
                         meta.duration_sec = Some(secs);

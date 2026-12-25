@@ -13,15 +13,15 @@ use std::{
 use symphonia::core::{
     audio::SampleBuffer,
     codecs::{
-        Decoder, DecoderOptions, CODEC_TYPE_AAC, CODEC_TYPE_ALAC, CODEC_TYPE_FLAC, CODEC_TYPE_MP3,
-        CODEC_TYPE_NULL, CODEC_TYPE_OPUS, CODEC_TYPE_VORBIS,
+        CodecParameters, Decoder, DecoderOptions, CODEC_TYPE_AAC, CODEC_TYPE_ALAC,
+        CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CODEC_TYPE_NULL, CODEC_TYPE_OPUS, CODEC_TYPE_VORBIS,
     },
     errors::Error as SymphoniaError,
     formats::{FormatOptions, FormatReader, SeekMode, SeekTo},
     io::MediaSourceStream,
     meta::MetadataOptions,
     probe::Hint,
-    units::Time,
+    units::{Time, TimeBase},
 };
 
 #[derive(Clone, Debug)]
@@ -264,6 +264,7 @@ pub(crate) struct SymphoniaDecoder {
     format: Box<dyn FormatReader>,
     decoder: Box<dyn Decoder>,
     track_id: u32,
+    container_time_base: Option<TimeBase>,
     sample_rate: u32,
     channels: usize,
     decoded_frames: u64,
@@ -292,7 +293,7 @@ impl SymphoniaDecoder {
             )
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("Probe failed: {e}")))?;
 
-        let format = probed.format;
+        let mut format = probed.format;
         let track = format
             .tracks()
             .iter()
@@ -300,23 +301,16 @@ impl SymphoniaDecoder {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "No supported audio track"))?;
 
         let track_id = track.id;
-        let params = track.codec_params.clone();
-        let sample_rate = params.sample_rate.unwrap_or(44_100);
-        let channels = params.channels.map(|c| c.count()).unwrap_or(2);
-        let bit_depth = params.bits_per_sample.unwrap_or(16) as u16;
+        let container_time_base = track.codec_params.time_base;
+        let mut params = track.codec_params.clone();
+        let alac_cfg = fixup_codec_params(&mut params);
 
-        // Guard against corrupted/absurd fragmented HLS MP4 header durations (> 24h).
-        let duration_sec = params.n_frames.and_then(|frames| {
-            if sample_rate == 0 || frames == 0 {
-                return None;
-            }
-            let secs = frames as f64 / sample_rate as f64;
-            if secs.is_finite() && secs > 0.0 && secs < 86_400.0 {
-                Some(secs)
-            } else {
-                None
-            }
-        });
+        let mut sample_rate = params.sample_rate.unwrap_or(0);
+        let mut channels = alac_cfg
+            .map(|c| c.channels as usize)
+            .or_else(|| params.channels.map(|c| c.count()))
+            .unwrap_or(2);
+        let bit_depth = params.bits_per_sample.unwrap_or(16) as u16;
 
         let ext_lower = extension_from_source(source_hint)
             .map(str::to_ascii_lowercase)
@@ -334,9 +328,56 @@ impl SymphoniaDecoder {
         }
         .to_string();
 
-        let decoder = symphonia::default::get_codecs()
+        let mut decoder = symphonia::default::get_codecs()
             .make(&params, &DecoderOptions::default())
             .map_err(|e| io::Error::other(format!("Codec init failed: {e}")))?;
+
+        let mut leftover = Vec::with_capacity(8192);
+        let mut sample_buf: Option<SampleBuffer<f32>> = None;
+
+        // Guard against invalid container sample rates (< 8000 Hz, e.g., MP4 stsd overflow)
+        // by probing the first decoded packet spec before initializing AudioOutput/Resampler.
+        if sample_rate < 8_000 {
+            for _ in 0..8 {
+                let Ok(packet) = format.next_packet() else {
+                    break;
+                };
+                if packet.track_id() != track_id {
+                    continue;
+                }
+                if let Ok(decoded) = decoder.decode(&packet) {
+                    let spec = *decoded.spec();
+                    if spec.rate >= 8_000 {
+                        sample_rate = spec.rate;
+                    }
+                    let ch = spec.channels.count().max(1);
+                    channels = ch;
+                    let frames = decoded.frames();
+                    let sbuf = sample_buf.get_or_insert_with(|| {
+                        SampleBuffer::<f32>::new(decoded.capacity() as u64, spec)
+                    });
+                    sbuf.copy_interleaved_ref(decoded);
+                    push_interleaved_to_stereo(sbuf.samples(), ch, frames, &mut leftover);
+                    break;
+                }
+            }
+            if sample_rate < 8_000 {
+                sample_rate = 44_100;
+            }
+        }
+
+        // Guard against corrupted/absurd fragmented HLS MP4 header durations (> 24h).
+        let duration_sec = params.n_frames.and_then(|frames| {
+            if sample_rate < 8_000 || frames == 0 {
+                return None;
+            }
+            let secs = frames as f64 / sample_rate as f64;
+            if secs.is_finite() && secs > 0.0 && secs < 86_400.0 {
+                Some(secs)
+            } else {
+                None
+            }
+        });
 
         let info = DecodedTrackInfo {
             codec_badge,
@@ -356,12 +397,13 @@ impl SymphoniaDecoder {
                 format,
                 decoder,
                 track_id,
+                container_time_base,
                 sample_rate,
                 channels,
                 decoded_frames: 0,
-                leftover: Vec::with_capacity(8192),
+                leftover,
                 leftover_pos: 0,
-                sample_buf: None,
+                sample_buf,
             },
             info,
         ))
@@ -423,25 +465,7 @@ impl SymphoniaDecoder {
                 *sbuf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
             }
             sbuf.copy_interleaved_ref(decoded);
-            let samples = sbuf.samples();
-
-            if ch == 2 {
-                self.leftover.extend_from_slice(samples);
-            } else if ch == 1 {
-                self.leftover.reserve(frames * 2);
-                for &s in samples {
-                    self.leftover.push(s);
-                    self.leftover.push(s);
-                }
-            } else {
-                // Multi-channel fallback folddown to stereo
-                self.leftover.reserve(frames * 2);
-                for frame in samples.chunks_exact(ch) {
-                    let c = if ch >= 3 { frame[2] * 0.7071 } else { 0.0 };
-                    self.leftover.push((frame[0] + c).clamp(-1.0, 1.0));
-                    self.leftover.push((frame[1] + c).clamp(-1.0, 1.0));
-                }
-            }
+            push_interleaved_to_stereo(sbuf.samples(), ch, frames, &mut self.leftover);
         }
 
         let frames = written_floats / 2;
@@ -453,28 +477,118 @@ impl SymphoniaDecoder {
         let clamped = sec.max(0.0);
         let secs = clamped.trunc() as u64;
         let frac = clamped.fract();
+        let valid_tb = self.container_time_base.filter(|tb| tb.denom >= 1_000);
+        let seek_to = if valid_tb.is_some() {
+            SeekTo::Time {
+                time: Time::new(secs, frac),
+                track_id: Some(self.track_id),
+            }
+        } else {
+            SeekTo::TimeStamp {
+                ts: (clamped * self.sample_rate as f64).round() as u64,
+                track_id: self.track_id,
+            }
+        };
         let seeked = self
             .format
-            .seek(
-                SeekMode::Coarse,
-                SeekTo::Time {
-                    time: Time::new(secs, frac),
-                    track_id: Some(self.track_id),
-                },
-            )
+            .seek(SeekMode::Coarse, seek_to)
             .map_err(|e| io::Error::other(format!("Seek failed: {e}")))?;
         self.decoder.reset();
         self.leftover.clear();
         self.leftover_pos = 0;
-        self.decoded_frames = seeked.actual_ts;
+        self.decoded_frames = if let Some(tb) = valid_tb {
+            let actual_time = tb.calc_time(seeked.actual_ts);
+            let actual_sec = actual_time.seconds as f64 + actual_time.frac;
+            (actual_sec * self.sample_rate as f64).round() as u64
+        } else {
+            seeked.actual_ts
+        };
         Ok(())
     }
 
     fn position_sec(&self) -> f64 {
-        if self.sample_rate == 0 {
+        if self.sample_rate < 8_000 {
             return 0.0;
         }
         self.decoded_frames as f64 / self.sample_rate as f64
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct AlacSpecificConfig {
+    pub(crate) bit_depth: u8,
+    pub(crate) channels: u8,
+    pub(crate) sample_rate: u32,
+}
+
+/// Parses Apple Lossless (`ALACSpecificConfig`) from `codec_params.extra_data`.
+/// Supports raw 24-byte `ALACSpecificConfig`, 28-byte version/flags + config, and
+/// 36-byte MP4 `alac` atom wrapper (`size(4) + "alac"(4) + ver/flags(4) + cfg(24)`).
+pub(crate) fn parse_alac_specific_config(extra_data: &[u8]) -> Option<AlacSpecificConfig> {
+    let cfg = if extra_data.len() >= 36 && &extra_data[4..8] == b"alac" {
+        &extra_data[12..36]
+    } else if extra_data.len() == 28 && extra_data[0..4] == [0, 0, 0, 0] {
+        &extra_data[4..28]
+    } else if extra_data.len() >= 24 {
+        &extra_data[0..24]
+    } else {
+        return None;
+    };
+
+    let bit_depth = cfg[5];
+    let channels = cfg[9];
+    let sample_rate = u32::from_be_bytes([cfg[20], cfg[21], cfg[22], cfg[23]]);
+    if !(8..=32).contains(&bit_depth)
+        || !(1..=8).contains(&channels)
+        || !(8_000..=768_000).contains(&sample_rate)
+    {
+        return None;
+    }
+    Some(AlacSpecificConfig {
+        bit_depth,
+        channels,
+        sample_rate,
+    })
+}
+
+/// Fixes Hi-Res Apple Music ALAC MP4 `CodecParameters` where the 16-bit `stsd`
+/// sample rate field overflows (>65,535 Hz) and reports `1 Hz` / `16-bit` instead
+/// of the true `ALACSpecificConfig` values (e.g., 192 kHz / 24-bit).
+pub(crate) fn fixup_codec_params(params: &mut CodecParameters) -> Option<AlacSpecificConfig> {
+    if params.codec != CODEC_TYPE_ALAC {
+        return None;
+    }
+    let alac = params
+        .extra_data
+        .as_deref()
+        .and_then(parse_alac_specific_config)?;
+    let existing_sr = params.sample_rate.unwrap_or(0);
+    if existing_sr < 8_000 || existing_sr != alac.sample_rate {
+        params.sample_rate = Some(alac.sample_rate);
+        params.bits_per_sample = Some(alac.bit_depth as u32);
+        params.time_base = Some(TimeBase::new(1, alac.sample_rate));
+    } else if params.bits_per_sample.unwrap_or(0) != alac.bit_depth as u32 {
+        params.bits_per_sample = Some(alac.bit_depth as u32);
+    }
+    Some(alac)
+}
+
+fn push_interleaved_to_stereo(samples: &[f32], ch: usize, frames: usize, out: &mut Vec<f32>) {
+    if ch == 2 {
+        out.extend_from_slice(samples);
+    } else if ch == 1 {
+        out.reserve(frames * 2);
+        for &s in samples {
+            out.push(s);
+            out.push(s);
+        }
+    } else {
+        out.reserve(frames * 2);
+        for frame in samples.chunks_exact(ch) {
+            let c = if ch >= 3 { frame[2] * 0.7071 } else { 0.0 };
+            out.push((frame[0] + c).clamp(-1.0, 1.0));
+            out.push((frame[1] + c).clamp(-1.0, 1.0));
+        }
     }
 }
 
@@ -491,4 +605,56 @@ fn extension_from_source(source: &str) -> Option<&str> {
 #[allow(dead_code)]
 pub(crate) fn dsd_info_summary(info: &DsdInfo) -> String {
     format!("{} ({} Hz)", info.format_badge(), info.sample_rate_hz)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_bridge::audio::output::select_optimal_sample_rate;
+
+    #[test]
+    fn parses_hires_alac_specific_config_24byte_and_36byte_atoms() {
+        // Synthetic 24-byte ALACSpecificConfig: frameLength=4096, bitDepth=24, channels=2, sampleRate=192000
+        let mut raw_cfg = [0u8; 24];
+        raw_cfg[0..4].copy_from_slice(&4096u32.to_be_bytes());
+        raw_cfg[5] = 24;
+        raw_cfg[9] = 2;
+        raw_cfg[20..24].copy_from_slice(&192_000u32.to_be_bytes());
+
+        let parsed_raw = parse_alac_specific_config(&raw_cfg).expect("24-byte ALAC config");
+        assert_eq!(parsed_raw.sample_rate, 192_000);
+        assert_eq!(parsed_raw.bit_depth, 24);
+        assert_eq!(parsed_raw.channels, 2);
+
+        // Synthetic 36-byte MP4 'alac' atom wrapper
+        let mut atom = Vec::with_capacity(36);
+        atom.extend_from_slice(&36u32.to_be_bytes());
+        atom.extend_from_slice(b"alac");
+        atom.extend_from_slice(&0u32.to_be_bytes());
+        atom.extend_from_slice(&raw_cfg);
+
+        let parsed_atom = parse_alac_specific_config(&atom).expect("36-byte MP4 alac atom");
+        assert_eq!(parsed_atom, parsed_raw);
+
+        // Verify fixup_codec_params overrides bogus MP4 stsd 1 Hz / 16-bit values
+        let mut params = CodecParameters::new();
+        params
+            .for_codec(CODEC_TYPE_ALAC)
+            .with_sample_rate(1)
+            .with_bits_per_sample(16)
+            .with_time_base(TimeBase::new(1, 1))
+            .with_extra_data(atom.into_boxed_slice());
+
+        let fixed = fixup_codec_params(&mut params).expect("ALAC fixup");
+        assert_eq!(fixed.sample_rate, 192_000);
+        assert_eq!(params.sample_rate, Some(192_000));
+        assert_eq!(params.bits_per_sample, Some(24));
+        assert_eq!(params.time_base, Some(TimeBase::new(1, 192_000)));
+
+        // Verify 192 kHz ALAC picks 96 kHz on a 96 kHz MacBook
+        assert_eq!(
+            select_optimal_sample_rate(fixed.sample_rate, &[44_100, 48_000, 88_200, 96_000]),
+            96_000
+        );
+    }
 }
