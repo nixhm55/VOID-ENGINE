@@ -68,7 +68,6 @@ rm -rf "$iconset"
 cp "$binary" "${contents}/MacOS/void"
 chmod 0755 "${contents}/MacOS/void"
 cp void.json "${contents}/Resources/void.json"
-cp void.json "${contents}/MacOS/void.json"
 
 # Generate Info.plist, Distribution XML, Welcome HTML, Conclusion HTML, and dark-matte background if needed
 python3 - "$staging" "$app_name" "$app_slug" "$version" "$engine_profile" "$pkg_bg" <<'PY'

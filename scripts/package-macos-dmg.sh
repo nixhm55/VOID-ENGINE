@@ -68,7 +68,6 @@ rm -rf "$iconset"
 cp "$binary" "${contents}/MacOS/void"
 chmod 0755 "${contents}/MacOS/void"
 cp void.json "${contents}/Resources/void.json"
-cp void.json "${contents}/MacOS/void.json"
 
 python3 - "${contents}/Info.plist" "$app_name" "$app_slug" "$version" "$engine_profile" <<'PY'
 import pathlib, sys
