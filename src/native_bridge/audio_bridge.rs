@@ -29,6 +29,14 @@ pub(crate) fn shutdown() {
     AudioEngine::global().shutdown();
 }
 
+pub(crate) fn supported_audio_extensions() -> &'static [&'static str] {
+    metadata::SUPPORTED_AUDIO_EXTENSIONS
+}
+
+pub(crate) fn expand_dropped_audio_paths(paths: &[std::path::PathBuf]) -> Vec<String> {
+    metadata::collect_audio_paths(paths)
+}
+
 fn verify_origin(origin: &str) -> Result<(), (String, &'static str)> {
     let Some(expected) = ALLOWED_HOST.get().and_then(|o| o.as_deref()) else {
         // Local void:// or localhost mode (no remote host pinned)
@@ -268,6 +276,41 @@ pub(crate) fn handle(
                 .map_err(|e| (format!("Metadata probe failed: {e}"), "OperationError"))?;
             serde_json::to_value(meta)
                 .map_err(|e| (format!("Failed to serialize metadata: {e}"), "OperationError"))
+        }
+        "audio.pickFiles" => {
+            let multiple = args
+                .get("multiple")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let directories = args
+                .get("directories")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let (tx, rx) = std::sync::mpsc::channel();
+            proxy
+                .send_event(UserEvent::PickAudioFiles {
+                    multiple,
+                    directories,
+                    response: tx,
+                })
+                .map_err(|_| (
+                    "Could not open the native file picker.".to_string(),
+                    "InvalidStateError",
+                ))?;
+            let raw_paths = match rx.recv_timeout(std::time::Duration::from_secs(300)) {
+                Ok(paths) => paths,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    return Err((
+                        "Timed out waiting for the native file picker.".to_string(),
+                        "AbortError",
+                    ));
+                }
+            };
+            let expanded = metadata::collect_audio_paths(&raw_paths);
+            Ok(Value::Array(
+                expanded.into_iter().map(Value::String).collect(),
+            ))
         }
         "audio.getState" => {
             let snap = engine.snapshot();

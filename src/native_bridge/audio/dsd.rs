@@ -394,9 +394,9 @@ impl DsdDecoder {
                         let mut acc_r = 0.0f32;
                         for k in 0..self.decimation_bytes {
                             let idx = self.dsf_block_pos + k;
-                            let (bl, br) = self.read_lr_bytes(idx, ch, blk);
-                            acc_l += self.byte_lut[bl as usize];
-                            acc_r += self.byte_lut[br as usize];
+                            let (sl, sr) = self.read_lr_pcm_sample(idx, ch, blk);
+                            acc_l += sl;
+                            acc_r += sr;
                         }
                         self.dsf_block_pos += self.decimation_bytes;
                         self.dsd_samples_read += (self.decimation_bytes * 8) as u64;
@@ -442,6 +442,42 @@ impl DsdDecoder {
         }
 
         Ok(written)
+    }
+
+    #[inline(always)]
+    fn channel_byte(&self, idx: usize, channel: usize, ch: usize, blk: usize) -> u8 {
+        match self.info.container {
+            DsdContainer::Dsf => self.dsf_block_buf[channel * blk + idx],
+            DsdContainer::Dff => self.dsf_block_buf[idx * ch + channel],
+        }
+    }
+
+    #[inline(always)]
+    fn read_lr_pcm_sample(&self, idx: usize, ch: usize, blk: usize) -> (f32, f32) {
+        if ch <= 2 {
+            let (bl, br) = self.read_lr_bytes(idx, ch, blk);
+            return (self.byte_lut[bl as usize], self.byte_lut[br as usize]);
+        }
+
+        // Multichannel SACD (3.0, 5.0, 5.1, 6ch+) ITU-R downmix to stereo
+        let fl = self.byte_lut[self.channel_byte(idx, 0, ch, blk) as usize];
+        let fr = self.byte_lut[self.channel_byte(idx, 1, ch, blk) as usize];
+        let c = self.byte_lut[self.channel_byte(idx, 2, ch, blk) as usize] * 0.7071;
+
+        let (ls, rs, lfe, norm) = if ch >= 6 {
+            let lfe_s = self.byte_lut[self.channel_byte(idx, 3, ch, blk) as usize] * 0.25;
+            let ls_s = self.byte_lut[self.channel_byte(idx, 4, ch, blk) as usize] * 0.5;
+            let rs_s = self.byte_lut[self.channel_byte(idx, 5, ch, blk) as usize] * 0.5;
+            (ls_s, rs_s, lfe_s, 0.6)
+        } else if ch == 5 {
+            let ls_s = self.byte_lut[self.channel_byte(idx, 3, ch, blk) as usize] * 0.5;
+            let rs_s = self.byte_lut[self.channel_byte(idx, 4, ch, blk) as usize] * 0.5;
+            (ls_s, rs_s, 0.0, 0.65)
+        } else {
+            (0.0, 0.0, 0.0, 0.75)
+        };
+
+        ((fl + c + ls + lfe) * norm, (fr + c + rs + lfe) * norm)
     }
 
     #[inline(always)]
@@ -626,6 +662,68 @@ mod tests {
         let dop_frames = dop.decode_frames(&mut dop_buf).unwrap();
         assert!(dop_frames > 0);
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn supports_dsd512_and_multichannel_downmix() {
+        // Build a synthetic 6-channel (5.1) DSD512 DSF file
+        let channels = 6u32;
+        let block_size = 4096usize;
+        let sample_rate = 22_579_200u32; // DSD512
+        let data_bytes = (block_size * channels as usize) as u64;
+        let total_size = DSF_HEADER_BYTES as u64 + data_bytes;
+
+        let mut out = Vec::with_capacity(total_size as usize);
+        out.extend_from_slice(b"DSD ");
+        out.extend_from_slice(&28u64.to_le_bytes());
+        out.extend_from_slice(&total_size.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&52u64.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&6u32.to_le_bytes()); // 5.1 channel type
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&((block_size as u64) * 8).to_le_bytes());
+        out.extend_from_slice(&(block_size as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(12 + data_bytes).to_le_bytes());
+        for ch in 0..channels as usize {
+            for i in 0..block_size {
+                let byte = if (i / 32 + ch) % 2 == 0 { 0xFF } else { 0x00 };
+                out.push(byte);
+            }
+        }
+
+        let path = std::env::temp_dir().join("void_test_dsd512_51.dsf");
+        std::fs::write(&path, &out).unwrap();
+        let spec = StreamSpec {
+            source: path.to_string_lossy().into_owned(),
+            headers: HashMap::new(),
+            cache_limit_bytes: 1024 * 1024,
+        };
+        let mut stream = AudioStream::open(&spec, None).unwrap();
+        let info = probe_dsd(&mut stream).unwrap().unwrap();
+        assert_eq!(info.format_badge(), "DSD512");
+        assert_eq!(info.channels, 6);
+
+        let mut dec = DsdDecoder::new(
+            stream,
+            info,
+            DsdOutputMode::Pcm {
+                target_rate: 88_200,
+            },
+        )
+        .unwrap();
+        let mut pcm = vec![0.0f32; 256];
+        let frames = dec.decode_frames(&mut pcm).unwrap();
+        assert!(frames > 0);
+        let peak = pcm.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+        assert!(peak > 0.01 && peak <= 1.0, "Unexpected 5.1 DSD512 peak={peak}");
         let _ = std::fs::remove_file(&path);
     }
 }

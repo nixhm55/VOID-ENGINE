@@ -1,23 +1,38 @@
 use super::{
     decoder::detect_eac3_atmos,
     dsd::{probe_dsd, read_dsf_id3v2_tail},
-    stream::{AudioStream, StreamSpec, DEFAULT_STREAM_CACHE_BYTES},
+    stream::{
+        is_remote_source, normalize_local_source, AudioStream, StreamSpec,
+        DEFAULT_STREAM_CACHE_BYTES,
+    },
 };
 use image::imageops::FilterType;
 use serde::Serialize;
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fs,
     io::{self, Cursor, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 use symphonia::core::{
-    codecs::{CODEC_TYPE_AAC, CODEC_TYPE_ALAC, CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CODEC_TYPE_NULL},
+    codecs::{
+        CODEC_TYPE_AAC, CODEC_TYPE_ALAC, CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CODEC_TYPE_NULL,
+        CODEC_TYPE_OPUS, CODEC_TYPE_VORBIS,
+    },
     formats::FormatOptions,
     io::MediaSourceStream,
     meta::{MetadataOptions, StandardTagKey},
     probe::Hint,
 };
+
+pub(crate) const SUPPORTED_AUDIO_EXTENSIONS: &[&str] = &[
+    "dsf", "dff", "m4a", "ec3", "flac", "wav", "aiff", "aif", "mp3", "mp4", "aac", "ogg", "opus",
+    "alac",
+];
+
+const MAX_SCAN_DEPTH: usize = 16;
+const MAX_SCAN_FILES: usize = 20_000;
+const MAX_SIDECAR_LYRICS_BYTES: u64 = 512 * 1024;
 
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -60,13 +75,23 @@ pub(crate) fn probe_metadata(
     source: &str,
     headers: HashMap<String, String>,
 ) -> io::Result<TrackMetadata> {
+    let local_path = if is_remote_source(source) {
+        None
+    } else {
+        Some(normalize_local_source(source)?)
+    };
+    let effective_source = local_path
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| source.to_string());
+
     let spec = StreamSpec {
-        source: source.to_string(),
+        source: effective_source.clone(),
         headers,
         cache_limit_bytes: DEFAULT_STREAM_CACHE_BYTES,
     };
     let mut stream = AudioStream::open(&spec, None)?;
-    let lower = source.to_ascii_lowercase();
+    let lower = effective_source.to_ascii_lowercase();
 
     // 1. Zero-waste DSD (.dsf / .dff) metadata path
     if let Some(dsd_info) = probe_dsd(&mut stream)? {
@@ -81,21 +106,22 @@ pub(crate) fn probe_metadata(
         if let Some(id3_bytes) = read_dsf_id3v2_tail(&mut stream, &dsd_info)? {
             parse_id3v2_into(&id3_bytes, &mut meta);
         }
+        maybe_load_sidecar_lyrics(local_path.as_deref(), &mut meta);
         return Ok(meta);
     }
 
     // 2. Check E-AC-3 JOC / Dolby Atmos
     let is_atmos = detect_eac3_atmos(&mut stream, &lower)?;
 
-    // 3. Probe container tags via Symphonia (works for ALAC, FLAC, MP4/Atmos, WAV, MP3)
+    // 3. Probe container tags via Symphonia (ALAC, FLAC, MP4/Atmos, WAV, AIFF, MP3, AAC, OGG)
     stream.seek(SeekFrom::Start(0))?;
     let mss = MediaSourceStream::new(Box::new(stream), Default::default());
     let mut hint = Hint::new();
-    if let Some(ext) = source
+    let ext_lower = effective_source
         .split(['?', '#'])
         .next()
-        .and_then(|s| s.rsplit_once('.').map(|(_, e)| e))
-    {
+        .and_then(|s| s.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()));
+    if let Some(ext) = ext_lower.as_deref() {
         hint.with_extension(ext);
     }
 
@@ -147,6 +173,10 @@ pub(crate) fn probe_metadata(
                     CODEC_TYPE_FLAC => "FLAC",
                     CODEC_TYPE_AAC => "AAC",
                     CODEC_TYPE_MP3 => "MP3",
+                    CODEC_TYPE_VORBIS => "VORBIS",
+                    CODEC_TYPE_OPUS => "OPUS",
+                    _ if matches!(ext_lower.as_deref(), Some("aiff" | "aif")) => "AIFF",
+                    _ if matches!(ext_lower.as_deref(), Some("wav")) => "WAV",
                     _ => "PCM",
                 }
                 .to_string();
@@ -161,7 +191,103 @@ pub(crate) fn probe_metadata(
         }
     }
 
+    maybe_load_sidecar_lyrics(local_path.as_deref(), &mut meta);
     Ok(meta)
+}
+
+/// Checks for sidecar `.lrc` (preferred, synced) or `.txt` lyrics next to a
+/// local audio file (same basename) when embedded lyrics are not present.
+pub(crate) fn maybe_load_sidecar_lyrics(audio_path: Option<&Path>, meta: &mut TrackMetadata) {
+    if meta.lyrics.is_some() {
+        return;
+    }
+    let Some(path) = audio_path else {
+        return;
+    };
+    for ext in ["lrc", "txt"] {
+        let candidate = path.with_extension(ext);
+        let Ok(file_meta) = fs::metadata(&candidate) else {
+            continue;
+        };
+        if !file_meta.is_file() || file_meta.len() == 0 || file_meta.len() > MAX_SIDECAR_LYRICS_BYTES
+        {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&candidate) else {
+            continue;
+        };
+        let raw = if bytes.len() >= 2
+            && ((bytes[0] == 0xFF && bytes[1] == 0xFE) || (bytes[0] == 0xFE && bytes[1] == 0xFF))
+        {
+            decode_utf16_bom(&bytes)
+        } else {
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        let cleaned = raw.trim_start_matches('\u{FEFF}').trim().to_string();
+        if !cleaned.is_empty() {
+            meta.lyrics_synced = looks_like_synced_lrc(&cleaned);
+            meta.lyrics = Some(cleaned);
+            return;
+        }
+    }
+}
+
+pub(crate) fn is_supported_audio_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .is_some_and(|ext| SUPPORTED_AUDIO_EXTENSIONS.contains(&ext.as_str()))
+}
+
+/// Expands a list of OS file/directory paths into deduplicated, sorted absolute
+/// audio file paths, filtering out OS junk (`.DS_Store`, `Icon\r`, `.m3u`, etc.),
+/// non-audio extensions, symlinks, and 0-byte files.
+pub(crate) fn collect_audio_paths<P: AsRef<Path>>(inputs: &[P]) -> Vec<String> {
+    let mut collected = BTreeSet::new();
+    for raw in inputs {
+        collect_entry(raw.as_ref(), 0, &mut collected);
+        if collected.len() >= MAX_SCAN_FILES {
+            break;
+        }
+    }
+    collected.into_iter().collect()
+}
+
+fn collect_entry(path: &Path, depth: usize, out: &mut BTreeSet<String>) {
+    if depth > MAX_SCAN_DEPTH || out.len() >= MAX_SCAN_FILES {
+        return;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    if meta.is_dir() {
+        let Ok(entries) = fs::read_dir(path) else {
+            return;
+        };
+        let mut children: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
+        children.sort();
+        for child in children {
+            collect_entry(&child, depth + 1, out);
+            if out.len() >= MAX_SCAN_FILES {
+                break;
+            }
+        }
+    } else if meta.is_file() {
+        if meta.len() == 0 {
+            return;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return;
+        };
+        if is_ignored_os_junk_file(name) || !is_supported_audio_extension(path) {
+            return;
+        }
+        let abs = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        out.insert(abs.to_string_lossy().into_owned());
+    }
 }
 
 fn apply_symphonia_revision(rev: &symphonia::core::meta::MetadataRevision, meta: &mut TrackMetadata) {
@@ -499,6 +625,92 @@ mod tests {
         assert_eq!(meta.title.as_deref(), Some("Habibi"));
         assert_eq!(meta.lyrics.as_deref(), Some(arabic_lrc));
         assert!(meta.lyrics_synced);
+    }
+
+    #[test]
+    fn collects_audio_paths_recursively_and_filters_junk_and_empty_files() {
+        let root = std::env::temp_dir().join(format!(
+            "void-audio-collect-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let nested = root.join("Album").join("Disc 1");
+        fs::create_dir_all(&nested).unwrap();
+
+        let valid_files = [
+            root.join("01.dsf"),
+            root.join("02.ec3"),
+            nested.join("03.flac"),
+            nested.join("04.m4a"),
+            nested.join("05.aiff"),
+            nested.join("06.ogg"),
+        ];
+        for path in &valid_files {
+            fs::write(path, b"audio-bytes").unwrap();
+        }
+
+        // Empty audio file & OS junk / non-audio files must be skipped.
+        fs::write(root.join("empty.flac"), b"").unwrap();
+        fs::write(root.join(".DS_Store"), b"junk").unwrap();
+        fs::write(root.join("Icon\r"), b"junk").unwrap();
+        fs::write(nested.join("._03.flac"), b"junk").unwrap();
+        fs::write(nested.join("playlist.m3u"), b"#EXTM3U").unwrap();
+        fs::write(nested.join("readme.txt"), b"notes").unwrap();
+
+        let collected = collect_audio_paths(&[root.clone(), valid_files[0].clone()]);
+        assert_eq!(collected.len(), valid_files.len());
+        assert!(collected.iter().any(|p| p.ends_with("01.dsf")));
+        assert!(collected.iter().any(|p| p.ends_with("02.ec3")));
+        assert!(collected.iter().any(|p| p.ends_with("03.flac")));
+        assert!(collected.iter().any(|p| p.ends_with("04.m4a")));
+        assert!(collected.iter().any(|p| p.ends_with("05.aiff")));
+        assert!(collected.iter().any(|p| p.ends_with("06.ogg")));
+        assert!(!collected.iter().any(|p| p.ends_with("empty.flac")));
+        assert!(!collected.iter().any(|p| p.contains(".DS_Store")));
+        assert!(!collected.iter().any(|p| p.contains("._03.flac")));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn loads_sidecar_lrc_over_txt_and_preserves_embedded_lyrics() {
+        let root = std::env::temp_dir().join(format!(
+            "void-audio-sidecar-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let track = root.join("track.flac");
+        let lrc = root.join("track.lrc");
+        let txt = root.join("track.txt");
+        fs::write(&track, b"flac").unwrap();
+        fs::write(&lrc, "[00:05.00] Synced line").unwrap();
+        fs::write(&txt, "Plain lyrics line").unwrap();
+
+        // Prefers .lrc when both exist
+        let mut meta = TrackMetadata::default();
+        maybe_load_sidecar_lyrics(Some(&track), &mut meta);
+        assert_eq!(meta.lyrics.as_deref(), Some("[00:05.00] Synced line"));
+        assert!(meta.lyrics_synced);
+
+        // Falls back to .txt when .lrc is absent
+        fs::remove_file(&lrc).unwrap();
+        let mut meta2 = TrackMetadata::default();
+        maybe_load_sidecar_lyrics(Some(&track), &mut meta2);
+        assert_eq!(meta2.lyrics.as_deref(), Some("Plain lyrics line"));
+        assert!(!meta2.lyrics_synced);
+
+        // Preserves embedded lyrics
+        let mut meta3 = TrackMetadata {
+            lyrics: Some("Embedded lyrics".to_string()),
+            lyrics_synced: false,
+            ..Default::default()
+        };
+        maybe_load_sidecar_lyrics(Some(&track), &mut meta3);
+        assert_eq!(meta3.lyrics.as_deref(), Some("Embedded lyrics"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     fn encode_syncsafe(v: u32) -> [u8; 4] {

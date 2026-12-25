@@ -1,6 +1,6 @@
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 #[cfg(all(
-    feature = "filesystem",
+    any(feature = "filesystem", feature = "audio"),
     not(any(target_os = "android", target_os = "macos"))
 ))]
 use rfd::FileDialog;
@@ -38,7 +38,7 @@ mod native_menu;
 #[cfg(target_os = "macos")]
 mod native_notifications;
 mod navigation;
-#[cfg(all(target_os = "macos", feature = "filesystem"))]
+#[cfg(all(target_os = "macos", any(feature = "filesystem", feature = "audio")))]
 mod open_panel;
 mod permissions;
 mod user_agent;
@@ -521,6 +521,76 @@ fn start_app(config: VoidConfig) -> wry::Result<()> {
                     .pick_folder()
                     .map(|path| path.to_string_lossy().into_owned());
                 let _ = response.send(selected);
+            }
+            #[cfg(all(feature = "audio", not(target_os = "android")))]
+            Event::UserEvent(native_bridge::UserEvent::PickAudioFiles {
+                multiple,
+                directories,
+                response,
+            }) => {
+                #[cfg(target_os = "macos")]
+                let selected = open_panel::pick_audio_files(
+                    multiple,
+                    directories,
+                    native_bridge::supported_audio_extensions(),
+                );
+                #[cfg(not(target_os = "macos"))]
+                let selected = {
+                    let dialog = FileDialog::new().set_title(if directories {
+                        "Choose music folders"
+                    } else {
+                        "Choose audio files"
+                    });
+                    let paths = if directories {
+                        if multiple {
+                            dialog.pick_folders().unwrap_or_default()
+                        } else {
+                            dialog.pick_folder().into_iter().collect()
+                        }
+                    } else {
+                        let dialog = dialog.add_filter(
+                            "Audio Files",
+                            native_bridge::supported_audio_extensions(),
+                        );
+                        if multiple {
+                            dialog.pick_files().unwrap_or_default()
+                        } else {
+                            dialog.pick_file().into_iter().collect()
+                        }
+                    };
+                    paths
+                        .into_iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect::<Vec<String>>()
+                };
+                let _ = response.send(selected);
+            }
+            #[cfg(all(feature = "max", feature = "audio", not(target_os = "android")))]
+            Event::UserEvent(native_bridge::UserEvent::FileDrop { paths }) => {
+                let current_origin = webview
+                    .url()
+                    .ok()
+                    .and_then(|url| native_bridge::secure_origin(&url));
+                if let Some(origin) = current_origin {
+                    let drop_proxy = proxy.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("void-file-drop".into())
+                        .spawn(move || {
+                            let expanded = native_bridge::expand_audio_drop_paths(&paths);
+                            if expanded.is_empty() {
+                                return;
+                            }
+                            if let Ok(encoded_paths) = serde_json::to_string(&expanded) {
+                                let source = format!(
+                                    "window.dispatchEvent(new CustomEvent('void:file-drop', {{ detail: {{ paths: {encoded_paths} }} }}));"
+                                );
+                                let _ = drop_proxy.send_event(native_bridge::UserEvent::Script {
+                                    origin,
+                                    source,
+                                });
+                            }
+                        });
+                }
             }
             #[cfg(target_os = "macos")]
             Event::UserEvent(native_bridge::UserEvent::DragWindow) => {

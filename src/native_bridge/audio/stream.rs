@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, VecDeque},
     fs::File,
     io::{self, Read, Seek, SeekFrom},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -13,7 +13,7 @@ use symphonia::core::io::MediaSource;
 
 /// Default sliding cache cap for ALAC/FLAC/Atmos streams (4 MiB).
 pub(crate) const DEFAULT_STREAM_CACHE_BYTES: usize = 4 * 1024 * 1024;
-/// Extended sliding cache cap for high-bitrate DSD256 streams (16 MiB).
+/// Extended sliding cache cap for high-bitrate DSD256/DSD512 streams (16 MiB).
 pub(crate) const DSD_STREAM_CACHE_BYTES: usize = 16 * 1024 * 1024;
 /// Each HTTP Range fetch block size (256 KiB).
 const RANGE_BLOCK_SIZE: usize = 256 * 1024;
@@ -28,7 +28,142 @@ pub(crate) struct StreamSpec {
 
 impl StreamSpec {
     pub(crate) fn is_remote(&self) -> bool {
-        self.source.starts_with("http://") || self.source.starts_with("https://")
+        is_remote_source(&self.source)
+    }
+}
+
+pub(crate) fn is_remote_source(source: &str) -> bool {
+    let trimmed = source.trim();
+    trimmed.starts_with("http://") || trimmed.starts_with("https://")
+}
+
+/// Normalizes and validates a local audio source path:
+/// - Rejects `blob:` and `data:` URLs with actionable errors.
+/// - Strips `file://` (and `file://localhost`) prefixes and percent-decodes `%20` / UTF-8.
+/// - Rejects bare non-existent filenames (from `<input type="file">`) with a clear error.
+/// - Rejects directories and 0-byte files.
+pub(crate) fn normalize_local_source(raw: &str) -> io::Result<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Audio source path is empty.",
+        ));
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("blob:") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Cannot open browser 'blob:' URL in the native audio engine (WebView hides OS file paths from <input type=\"file\">). Use window.voidAudio.pickFiles() or drag-and-drop instead.",
+        ));
+    }
+    if lower.starts_with("data:") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Cannot open inline 'data:' URL in the native audio engine. Pass a real local file path or HTTP(S) stream URL.",
+        ));
+    }
+
+    let candidate: PathBuf = if lower.starts_with("file://") {
+        let without_scheme = &trimmed[7..];
+        let without_host = if without_scheme
+            .get(..10)
+            .is_some_and(|p| p.eq_ignore_ascii_case("localhost/"))
+        {
+            &without_scheme[9..]
+        } else {
+            without_scheme
+        };
+        let without_query = without_host.split(['?', '#']).next().unwrap_or(without_host);
+        let decoded = percent_decode_utf8(without_query);
+        #[cfg(target_os = "windows")]
+        let decoded = {
+            let bytes = decoded.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0] == b'/'
+                && bytes[1].is_ascii_alphabetic()
+                && bytes[2] == b':'
+            {
+                decoded[1..].to_string()
+            } else {
+                decoded
+            }
+        };
+        PathBuf::from(decoded)
+    } else {
+        let direct = PathBuf::from(trimmed);
+        if direct.exists() {
+            direct
+        } else if trimmed.contains('%') {
+            let decoded = PathBuf::from(percent_decode_utf8(trimmed));
+            if decoded.exists() {
+                decoded
+            } else {
+                direct
+            }
+        } else {
+            direct
+        }
+    };
+
+    if !candidate.exists() {
+        let has_sep = trimmed.contains('/') || trimmed.contains('\\');
+        if !has_sep && !lower.starts_with("file://") {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "Local audio source '{trimmed}' is a bare filename without a directory path (WebView hides real OS paths from <input type=\"file\">). Use window.voidAudio.pickFiles() or drag-and-drop instead."
+                ),
+            ));
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("Local audio file not found: {}", candidate.display()),
+        ));
+    }
+
+    let meta = std::fs::metadata(&candidate)?;
+    if meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Audio source is a directory, not a file: {}", candidate.display()),
+        ));
+    }
+    if meta.len() == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Audio file is empty (0 bytes): {}", candidate.display()),
+        ));
+    }
+
+    Ok(candidate)
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -59,8 +194,8 @@ impl AudioStream {
             let stream = HttpRangeStream::open(spec, metrics)?;
             Ok(Self::Http(stream))
         } else {
-            let path = Path::new(&spec.source);
-            let file = File::open(path)?;
+            let path = normalize_local_source(&spec.source)?;
+            let file = File::open(&path)?;
             let len = file.metadata()?.len();
             if let Some(m) = metrics {
                 m.total_bytes.store(len, Ordering::Relaxed);
@@ -362,5 +497,35 @@ mod tests {
             Some(901_234_567)
         );
         assert_eq!(parse_content_range_total("bytes 0-100/*"), None);
+    }
+
+    #[test]
+    fn normalizes_file_urls_and_rejects_blob_or_bare_filenames() {
+        let dir = std::env::temp_dir().join("void_stream_path_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let song = dir.join("01 Café Track.flac");
+        std::fs::write(&song, b"fLaC0000").unwrap();
+        let empty = dir.join("empty.flac");
+        std::fs::write(&empty, b"").unwrap();
+
+        let file_url = format!(
+            "file://{}/01%20Caf%C3%A9%20Track.flac",
+            dir.to_string_lossy()
+        );
+        let resolved = normalize_local_source(&file_url).expect("file:// URL should resolve");
+        assert_eq!(resolved, song);
+
+        let blob_err = normalize_local_source("blob:null/1234").unwrap_err();
+        assert_eq!(blob_err.kind(), io::ErrorKind::InvalidInput);
+        assert!(blob_err.to_string().contains("pickFiles"));
+
+        let bare_err = normalize_local_source("01 Track.flac").unwrap_err();
+        assert_eq!(bare_err.kind(), io::ErrorKind::NotFound);
+        assert!(bare_err.to_string().contains("bare filename"));
+
+        let empty_err = normalize_local_source(&empty.to_string_lossy()).unwrap_err();
+        assert_eq!(empty_err.kind(), io::ErrorKind::InvalidData);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

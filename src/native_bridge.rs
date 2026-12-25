@@ -62,6 +62,16 @@ pub(crate) fn shutdown_audio() {
     audio_bridge::shutdown();
 }
 
+#[cfg(all(feature = "audio", not(target_os = "android")))]
+pub(crate) fn supported_audio_extensions() -> &'static [&'static str] {
+    audio_bridge::supported_audio_extensions()
+}
+
+#[cfg(all(feature = "max", feature = "audio", not(target_os = "android")))]
+pub(crate) fn expand_audio_drop_paths(paths: &[std::path::PathBuf]) -> Vec<String> {
+    audio_bridge::expand_dropped_audio_paths(paths)
+}
+
 #[cfg(all(feature = "filesystem", not(target_os = "android")))]
 const MAX_FILESYSTEM_WORKERS: usize = 4;
 
@@ -165,6 +175,18 @@ pub(crate) enum UserEvent {
     #[cfg(all(feature = "filesystem", not(target_os = "android")))]
     PickFolder {
         response: std::sync::mpsc::Sender<Option<String>>,
+    },
+    /// Native audio file / folder picker (runs on the UI thread).
+    #[cfg(all(feature = "audio", not(target_os = "android")))]
+    PickAudioFiles {
+        multiple: bool,
+        directories: bool,
+        response: std::sync::mpsc::Sender<Vec<String>>,
+    },
+    /// Native OS drag-and-drop file paths (`max` profile only).
+    #[cfg(all(feature = "max", feature = "audio", not(target_os = "android")))]
+    FileDrop {
+        paths: Vec<std::path::PathBuf>,
     },
 }
 
@@ -313,6 +335,23 @@ pub(crate) fn configure(
             .with_initialization_script(include_str!("native_bridge/audio-shim.js"))
     };
     #[cfg(not(all(feature = "audio", not(target_os = "android"))))]
+    let builder = builder;
+    #[cfg(all(feature = "max", feature = "audio", not(target_os = "android")))]
+    let builder = {
+        let drop_proxy = proxy.clone();
+        builder.with_drag_drop_handler(move |event| match event {
+            wry::DragDropEvent::Drop { paths, .. } => {
+                if !paths.is_empty() {
+                    let _ = drop_proxy.send_event(UserEvent::FileDrop { paths });
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        })
+    };
+    #[cfg(not(all(feature = "max", feature = "audio", not(target_os = "android"))))]
     let builder = builder;
 
     builder.with_ipc_handler(move |request: Request<String>| {
@@ -556,7 +595,12 @@ fn process_call(uri: &str, body: &str) -> Option<String> {
 #[cfg(any(
     all(
         not(target_os = "android"),
-        any(feature = "bluetooth", feature = "filesystem", feature = "audio")
+        any(
+            feature = "bluetooth",
+            feature = "filesystem",
+            feature = "audio",
+            feature = "max"
+        )
     ),
     all(target_os = "macos", feature = "max")
 ))]

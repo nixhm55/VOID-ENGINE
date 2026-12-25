@@ -25,6 +25,7 @@ unsafe extern "C" {}
 
 const NS_MODAL_RESPONSE_OK: isize = 1;
 
+#[cfg(feature = "filesystem")]
 pub(crate) fn pick_folder(message: &str) -> Option<String> {
     unsafe {
         let class = objc_getClass(c"NSOpenPanel".as_ptr());
@@ -67,7 +68,7 @@ pub(crate) fn pick_folder(message: &str) -> Option<String> {
 
         // Keep the Powerbox extension active for the rest of the session. On a
         // non-sandboxed development build this simply returns NO.
-        send_bool_arg(url, selector(c"startAccessingSecurityScopedResource"), 1);
+        send_bool(url, selector(c"startAccessingSecurityScopedResource"));
 
         let path = send_object(url, selector(c"path"));
         let value = nsstring_to_string(path);
@@ -76,6 +77,99 @@ pub(crate) fn pick_folder(message: &str) -> Option<String> {
         } else {
             Some(value)
         }
+    }
+}
+
+#[cfg(feature = "audio")]
+pub(crate) fn pick_audio_files(
+    multiple: bool,
+    directories: bool,
+    allowed_extensions: &[&str],
+) -> Vec<String> {
+    unsafe {
+        let class = objc_getClass(c"NSOpenPanel".as_ptr());
+        if class.is_null() {
+            return Vec::new();
+        }
+        let panel = send_object(class, selector(c"openPanel"));
+        if panel.is_null() {
+            return Vec::new();
+        }
+
+        send_bool_arg(panel, selector(c"setCanChooseFiles:"), 1);
+        send_bool_arg(
+            panel,
+            selector(c"setCanChooseDirectories:"),
+            if directories { 1 } else { 0 },
+        );
+        send_bool_arg(
+            panel,
+            selector(c"setAllowsMultipleSelection:"),
+            if multiple { 1 } else { 0 },
+        );
+        send_bool_arg(panel, selector(c"setCanCreateDirectories:"), 0);
+        send_bool_arg(panel, selector(c"setResolvesAliases:"), 1);
+        send_bool_arg(panel, selector(c"setShowsHiddenFiles:"), 0);
+
+        let prompt = nsstring("Open");
+        if !prompt.is_null() {
+            send_object_arg(panel, selector(c"setPrompt:"), prompt);
+            send_void(prompt, selector(c"release"));
+        }
+        let text = nsstring(if directories {
+            "Choose audio files or folders"
+        } else {
+            "Choose audio files"
+        });
+        if !text.is_null() {
+            send_object_arg(panel, selector(c"setMessage:"), text);
+            send_void(text, selector(c"release"));
+        }
+
+        if !allowed_extensions.is_empty() {
+            let arr_class = objc_getClass(c"NSMutableArray".as_ptr());
+            if !arr_class.is_null() {
+                let arr = send_object(
+                    send_object(arr_class, selector(c"alloc")),
+                    selector(c"init"),
+                );
+                if !arr.is_null() {
+                    for ext in allowed_extensions {
+                        let s = nsstring(ext);
+                        if !s.is_null() {
+                            send_object_arg(arr, selector(c"addObject:"), s);
+                            send_void(s, selector(c"release"));
+                        }
+                    }
+                    send_object_arg(panel, selector(c"setAllowedFileTypes:"), arr);
+                    send_void(arr, selector(c"release"));
+                }
+            }
+        }
+
+        if send_isize(panel, selector(c"runModal")) != NS_MODAL_RESPONSE_OK {
+            return Vec::new();
+        }
+
+        let urls = send_object(panel, selector(c"URLs"));
+        if urls.is_null() {
+            return Vec::new();
+        }
+        let count = send_usize(urls, selector(c"count"));
+        let mut results = Vec::with_capacity(count);
+        for idx in 0..count {
+            let url = send_object_usize_arg(urls, selector(c"objectAtIndex:"), idx);
+            if url.is_null() {
+                continue;
+            }
+            send_bool(url, selector(c"startAccessingSecurityScopedResource"));
+            let path = send_object(url, selector(c"path"));
+            let value = nsstring_to_string(path);
+            if !value.is_empty() {
+                results.push(value);
+            }
+        }
+        results
     }
 }
 
@@ -143,4 +237,24 @@ unsafe fn send_isize(receiver: Object, selector: Selector) -> isize {
     let function: unsafe extern "C" fn(Object, Selector) -> isize =
         mem::transmute(objc_msgSend as *const ());
     function(receiver, selector)
+}
+
+unsafe fn send_bool(receiver: Object, selector: Selector) -> i8 {
+    let function: unsafe extern "C" fn(Object, Selector) -> i8 =
+        mem::transmute(objc_msgSend as *const ());
+    function(receiver, selector)
+}
+
+#[cfg(feature = "audio")]
+unsafe fn send_usize(receiver: Object, selector: Selector) -> usize {
+    let function: unsafe extern "C" fn(Object, Selector) -> usize =
+        mem::transmute(objc_msgSend as *const ());
+    function(receiver, selector)
+}
+
+#[cfg(feature = "audio")]
+unsafe fn send_object_usize_arg(receiver: Object, selector: Selector, value: usize) -> Object {
+    let function: unsafe extern "C" fn(Object, Selector, usize) -> Object =
+        mem::transmute(objc_msgSend as *const ());
+    function(receiver, selector, value)
 }

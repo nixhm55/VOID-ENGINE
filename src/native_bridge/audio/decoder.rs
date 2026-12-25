@@ -1,7 +1,10 @@
 use super::{
     dsd::{probe_dsd, DsdDecoder, DsdInfo, DsdOutputMode},
     sidecar::{AtmosMetadata, AtmosRenderMode, CavernSupervisor},
-    stream::{AudioStream, BufferMetrics, StreamSpec, DEFAULT_STREAM_CACHE_BYTES, DSD_STREAM_CACHE_BYTES},
+    stream::{
+        normalize_local_source, AudioStream, BufferMetrics, StreamSpec, DEFAULT_STREAM_CACHE_BYTES,
+        DSD_STREAM_CACHE_BYTES,
+    },
 };
 use std::{
     io::{self, Seek, SeekFrom},
@@ -9,7 +12,10 @@ use std::{
 };
 use symphonia::core::{
     audio::SampleBuffer,
-    codecs::{Decoder, DecoderOptions, CODEC_TYPE_AAC, CODEC_TYPE_ALAC, CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CODEC_TYPE_NULL},
+    codecs::{
+        Decoder, DecoderOptions, CODEC_TYPE_AAC, CODEC_TYPE_ALAC, CODEC_TYPE_FLAC, CODEC_TYPE_MP3,
+        CODEC_TYPE_NULL, CODEC_TYPE_OPUS, CODEC_TYPE_VORBIS,
+    },
     errors::Error as SymphoniaError,
     formats::{FormatOptions, FormatReader, SeekMode, SeekTo},
     io::MediaSourceStream,
@@ -98,7 +104,9 @@ impl ActiveDecoder {
             let supervisor = CavernSupervisor::global();
             supervisor.set_mode(atmos_mode, 1.0, 1.0)?;
             let meta = if !spec.is_remote() {
-                supervisor.open_path(&spec.source)?
+                let normalized = normalize_local_source(&spec.source)?;
+                let normalized_str = normalized.to_string_lossy();
+                supervisor.open_path(&normalized_str)?
             } else {
                 stream.seek(SeekFrom::Start(0))?;
                 let expected = stream.len().unwrap_or(0) as i64;
@@ -315,11 +323,18 @@ impl SymphoniaDecoder {
             }
         });
 
+        let ext_lower = extension_from_source(source_hint)
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
         let codec_badge = match params.codec {
             CODEC_TYPE_ALAC => "ALAC",
             CODEC_TYPE_FLAC => "FLAC",
             CODEC_TYPE_AAC => "AAC",
             CODEC_TYPE_MP3 => "MP3",
+            CODEC_TYPE_VORBIS => "VORBIS",
+            CODEC_TYPE_OPUS => "OPUS",
+            _ if ext_lower == "aiff" || ext_lower == "aif" => "AIFF",
+            _ if ext_lower == "wav" => "WAV",
             _ => "PCM",
         }
         .to_string();

@@ -13,7 +13,7 @@ lite = []
 geolocation = []
 bluetooth = ["dep:btleplug", "dep:tokio", "dep:futures-util", "dep:rfd", "dep:uuid"]
 filesystem = ["dep:rfd", "dep:uuid"]
-audio = ["dep:symphonia", "dep:cpal", "dep:ringbuf", "dep:ureq", "dep:image"]
+audio = ["dep:symphonia", "dep:cpal", "dep:ringbuf", "dep:ureq", "dep:image", "dep:rfd"]
 max = ["lite", "geolocation", "bluetooth", "filesystem", "audio", "wry/devtools"]
 
 [package.metadata.bundle]
@@ -60,7 +60,7 @@ btleplug = { version = "0.13.5", optional = true }
 tokio = { version = "1.53", features = ["rt-multi-thread", "time"], optional = true }
 futures-util = { version = "0.3", optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
-symphonia = { version = "0.5", default-features = false, features = ["alac", "flac", "isomp4", "wav", "mp3", "aac", "pcm", "opt-simd"], optional = true }
+symphonia = { version = "0.5", default-features = false, features = ["alac", "flac", "isomp4", "wav", "aiff", "mp3", "aac", "ogg", "vorbis", "pcm", "opt-simd"], optional = true }
 cpal = { version = "0.15", optional = true }
 ringbuf = { version = "0.4", optional = true }
 ureq = { version = "2.12", default-features = false, features = ["tls"], optional = true }
@@ -158,6 +158,12 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.symphonia-format-riff]
+opt-level = 3
+
+[profile.release.package.symphonia-format-ogg]
+opt-level = 3
+
+[profile.release.package.symphonia-codec-vorbis]
 opt-level = 3
 
 [profile.release.package.ringbuf]

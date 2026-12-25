@@ -107,6 +107,13 @@
     getState() {
       return call('audio.getState');
     },
+    pickFiles(options = {}) {
+      const payload = {
+        multiple: options && typeof options.multiple === 'boolean' ? options.multiple : true,
+        directories: Boolean(options && options.directories),
+      };
+      return call('audio.pickFiles', payload);
+    },
     on,
     off,
     onStateChange(cb) { return on('stateChange', cb); },
