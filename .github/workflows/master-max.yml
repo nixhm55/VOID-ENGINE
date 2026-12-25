@@ -96,10 +96,10 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - name: Install native WebKit build dependencies
+      - name: Install native WebKit and ALSA audio build dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev libdbus-1-dev
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev libdbus-1-dev libasound2-dev
       - uses: dtolnay/rust-toolchain@stable
         id: rust
       - uses: Swatinem/rust-cache@v2
