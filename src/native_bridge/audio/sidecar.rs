@@ -1,7 +1,7 @@
 use std::{
     env,
     io::{self, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -202,6 +202,35 @@ impl CavernSupervisor {
         ];
 
         candidates.into_iter().find(|p| p.is_file())
+    }
+
+    /// Resolves the bundled `truehdd` binary next to the `cavern` sidecar binary
+    /// or next to the main `void` executable FIRST (checking target-triple and
+    /// plain names). Honors `VOID_TRUEHDD_BIN` override when set.
+    pub(crate) fn resolve_truehdd_binary_path(cavern_bin: &Path) -> Option<PathBuf> {
+        if let Ok(override_path) = env::var("VOID_TRUEHDD_BIN") {
+            let p = PathBuf::from(override_path);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+
+        let mut search_dirs = Vec::new();
+        if let Some(cavern_dir) = cavern_bin.parent() {
+            search_dirs.push(cavern_dir.to_path_buf());
+            search_dirs.push(cavern_dir.join("../Helpers"));
+            search_dirs.push(cavern_dir.join("../Resources"));
+        }
+        if let Ok(exe) = env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                search_dirs.push(exe_dir.to_path_buf());
+                search_dirs.push(exe_dir.join("../Helpers"));
+                search_dirs.push(exe_dir.join("../Resources"));
+            }
+        }
+
+        let names = truehdd_candidate_names();
+        resolve_binary_in_dirs(&search_dirs, &names)
     }
 
     pub(crate) fn set_mode(
@@ -413,10 +442,13 @@ fn ensure_spawned(
     if env::var_os("VOID_TRUEHD_TIMEOUT_SECS").is_none() {
         cmd.env("VOID_TRUEHD_TIMEOUT_SECS", TRUEHD_DECODE_TIMEOUT_SECS);
     }
+    if let Some(bundled_truehdd) = CavernSupervisor::resolve_truehdd_binary_path(&bin) {
+        cmd.env("VOID_TRUEHDD_BIN", &bundled_truehdd);
+    }
     if let Some(home) = env::var_os("HOME") {
         cmd.env("HOME", &home);
     }
-    if let Some(enriched_path) = build_sidecar_path_env() {
+    if let Some(enriched_path) = build_sidecar_path_env(bin.parent()) {
         cmd.env("PATH", enriched_path);
     }
 
@@ -557,13 +589,69 @@ fn parse_metadata(payload: &[u8]) -> io::Result<AtmosMetadata> {
     })
 }
 
-/// Preserves the existing `PATH` and appends `~/.cargo/bin`, `/opt/homebrew/bin`,
-/// and `/usr/local/bin` when absent so GUI `.app` bundles launched from Finder can
-/// always resolve `truehdd` and `ffmpeg` inside `cavern-sidecar`.
-fn build_sidecar_path_env() -> Option<std::ffi::OsString> {
-    let mut dirs: Vec<PathBuf> = env::var_os("PATH")
-        .map(|p| env::split_paths(&p).collect())
-        .unwrap_or_default();
+/// Searches `dirs` in priority order for the first existing file matching any of `names`.
+fn resolve_binary_in_dirs(dirs: &[PathBuf], names: &[&str]) -> Option<PathBuf> {
+    for dir in dirs {
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn truehdd_candidate_names() -> Vec<&'static str> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        vec!["truehdd-aarch64-apple-darwin", "truehdd", "truehdd-x86_64-apple-darwin"]
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        vec!["truehdd-x86_64-apple-darwin", "truehdd", "truehdd-aarch64-apple-darwin"]
+    }
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        vec!["truehdd-x86_64-pc-windows-msvc.exe", "truehdd.exe", "truehdd"]
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        vec!["truehdd-x86_64-unknown-linux-gnu", "truehdd"]
+    }
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )))]
+    {
+        vec!["truehdd", "truehdd.exe"]
+    }
+}
+
+/// Prepends the bundled `cavern` and `void` executable directories to `PATH` so
+/// bundled `truehdd` is always resolved first, while preserving developer fallback paths.
+fn build_sidecar_path_env(cavern_dir: Option<&Path>) -> Option<std::ffi::OsString> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = cavern_dir {
+        dirs.push(dir.to_path_buf());
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            if !dirs.iter().any(|d| d == exe_dir) {
+                dirs.push(exe_dir.to_path_buf());
+            }
+        }
+    }
+
+    if let Some(existing) = env::var_os("PATH") {
+        for p in env::split_paths(&existing) {
+            if !dirs.iter().any(|d| d == &p) {
+                dirs.push(p);
+            }
+        }
+    }
 
     let mut extras: Vec<PathBuf> = Vec::new();
     if let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) {
@@ -596,10 +684,15 @@ fn sidecar_binary_name() -> &'static str {
     {
         "cavern-x86_64-pc-windows-msvc.exe"
     }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        "cavern-x86_64-unknown-linux-gnu"
+    }
     #[cfg(not(any(
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "macos", target_arch = "x86_64"),
-        all(target_os = "windows", target_arch = "x86_64")
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "x86_64")
     )))]
     {
         "cavern-sidecar"
@@ -667,5 +760,60 @@ mod tests {
         // Misaligned payload (not a multiple of 8 bytes) must be rejected
         let bad = vec![0u8; 6];
         assert!(decode_pcm_payload(&bad, &mut out).is_err());
+    }
+
+    #[test]
+    fn resolves_bundled_truehdd_next_to_cavern_and_void_across_platforms() {
+        let root = std::env::temp_dir().join(format!("void-truehdd-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cavern_dir = root.join("MacOS");
+        let fallback_dir = root.join("Fallback");
+        std::fs::create_dir_all(&cavern_dir).unwrap();
+        std::fs::create_dir_all(&fallback_dir).unwrap();
+
+        // Verify macOS, Windows, and Linux bundled target-triple naming conventions
+        for (platform_name, candidates) in [
+            (
+                "truehdd-aarch64-apple-darwin",
+                vec!["truehdd-aarch64-apple-darwin", "truehdd"],
+            ),
+            (
+                "truehdd-x86_64-apple-darwin",
+                vec!["truehdd-x86_64-apple-darwin", "truehdd"],
+            ),
+            (
+                "truehdd-x86_64-pc-windows-msvc.exe",
+                vec!["truehdd-x86_64-pc-windows-msvc.exe", "truehdd.exe"],
+            ),
+            (
+                "truehdd-x86_64-unknown-linux-gnu",
+                vec!["truehdd-x86_64-unknown-linux-gnu", "truehdd"],
+            ),
+        ] {
+            let bundled = cavern_dir.join(platform_name);
+            let fallback = fallback_dir.join("truehdd");
+            std::fs::write(&bundled, b"stub").unwrap();
+            std::fs::write(&fallback, b"fallback").unwrap();
+
+            let resolved = resolve_binary_in_dirs(
+                &[cavern_dir.clone(), fallback_dir.clone()],
+                &candidates,
+            )
+            .expect("bundled truehdd should resolve");
+            assert_eq!(resolved, bundled);
+            let _ = std::fs::remove_file(&bundled);
+        }
+
+        // When cavern dir lacks truehdd, falls back to next directory (main void exe dir)
+        let in_fallback = fallback_dir.join("truehdd");
+        std::fs::write(&in_fallback, b"fallback").unwrap();
+        let resolved = resolve_binary_in_dirs(
+            &[cavern_dir.clone(), fallback_dir.clone()],
+            &["truehdd-aarch64-apple-darwin", "truehdd"],
+        )
+        .expect("fallback dir truehdd should resolve");
+        assert_eq!(resolved, in_fallback);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

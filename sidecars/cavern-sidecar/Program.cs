@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text;
 using Cavern;
 using Cavern.Format;
@@ -36,6 +37,588 @@ internal enum ResponseType : byte
     Error = 0x84,
     Pong = 0x85,
     Ok = 0x86,
+}
+
+/// <summary>
+/// Pure-C#, zero-dependency streaming Matroska (EBML) TrueHD elementary stream demuxer.
+/// Parses EBML -> Segment -> Tracks -> TrackEntry (CodecID == A_TRUEHD / A_MLP, including
+/// optional header-stripping ContentCompression) and streams Cluster -> SimpleBlock /
+/// BlockGroup -> Block payloads with full support for No-lacing, Xiph lacing, Fixed-size
+/// lacing, and EBML lacing. Eliminates any runtime dependency on ffmpeg.
+/// </summary>
+internal static class MatroskaTrueHdDemuxer
+{
+    private const uint IdEbml = 0x1A45DFA3;
+    private const uint IdSegment = 0x18538067;
+    private const uint IdTracks = 0x1654AE6B;
+    private const uint IdTrackEntry = 0xAE;
+    private const uint IdTrackNumber = 0xD7;
+    private const uint IdCodecId = 0x86;
+    private const uint IdContentEncodings = 0x6D80;
+    private const uint IdContentEncoding = 0x6240;
+    private const uint IdContentCompression = 0x5034;
+    private const uint IdContentCompAlgo = 0x4254;
+    private const uint IdContentCompSettings = 0x4255;
+    private const uint IdCluster = 0x1F43B675;
+    private const uint IdSimpleBlock = 0xA3;
+    private const uint IdBlockGroup = 0xA0;
+    private const uint IdBlock = 0xA1;
+
+    private readonly struct TrueHdTrackInfo
+    {
+        public readonly ulong TrackNumber;
+        public readonly byte[]? HeaderStripPrefix;
+
+        public TrueHdTrackInfo(ulong trackNumber, byte[]? headerStripPrefix)
+        {
+            TrackNumber = trackNumber;
+            HeaderStripPrefix = headerStripPrefix;
+        }
+    }
+
+    public static bool TryExtract(string containerPath, string outputThdPath)
+    {
+        using var inFs = new FileStream(
+            containerPath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.Read,
+            bufferSize: 256 * 1024,
+            FileOptions.SequentialScan);
+        using var outFs = new FileStream(
+            outputThdPath,
+            FileMode.Create,
+            FileAccess.Write,
+            FileShare.None,
+            bufferSize: 256 * 1024,
+            FileOptions.SequentialScan);
+        return TryExtract(inFs, outFs);
+    }
+
+    public static bool TryExtract(Stream src, Stream dst)
+    {
+        if (!src.CanSeek || src.Length < 16) return false;
+        src.Position = 0;
+
+        // Verify EBML header magic (0x1A 0x45 0xDF 0xA3)
+        if (!TryReadElementHeader(src, out uint firstId, out long firstSize, out bool firstUnknown)
+            || firstId != IdEbml
+            || firstUnknown
+            || firstSize < 0)
+        {
+            return false;
+        }
+        src.Position += firstSize;
+
+        // Locate Segment (0x18538067)
+        long segEnd = src.Length;
+        bool foundSegment = false;
+        while (src.Position < src.Length)
+        {
+            if (!TryReadElementHeader(src, out uint id, out long size, out bool isUnknown))
+            {
+                break;
+            }
+            if (id == IdSegment)
+            {
+                segEnd = isUnknown ? src.Length : Math.Min(src.Length, src.Position + size);
+                foundSegment = true;
+                break;
+            }
+            if (isUnknown || size < 0) break;
+            src.Position = Math.Min(src.Length, src.Position + size);
+        }
+        if (!foundSegment) return false;
+
+        long segContentStart = src.Position;
+
+        // Pass 1: find Tracks (0x1654AE6B) to identify the A_TRUEHD / A_MLP TrackNumber
+        TrueHdTrackInfo? targetTrack = null;
+        while (src.Position < segEnd)
+        {
+            long elemStart = src.Position;
+            if (!TryReadElementHeader(src, out uint id, out long size, out bool isUnknown))
+            {
+                break;
+            }
+            if (id == IdTracks)
+            {
+                long tracksEnd = isUnknown ? segEnd : Math.Min(segEnd, src.Position + size);
+                targetTrack = ParseTracksForTrueHd(src, tracksEnd);
+                if (targetTrack.HasValue) break;
+                src.Position = tracksEnd;
+                continue;
+            }
+            if (id == IdCluster)
+            {
+                // Clusters come after Tracks in standard Matroska; stop Pass 1 only if Tracks wasn't found yet
+                // by skipping past this Cluster if size is known, otherwise break.
+                if (isUnknown || size < 0) break;
+                src.Position = Math.Min(segEnd, src.Position + size);
+                continue;
+            }
+            if (isUnknown || size < 0) break;
+            long nextPos = src.Position + size;
+            if (nextPos <= elemStart) break;
+            src.Position = Math.Min(segEnd, nextPos);
+        }
+
+        if (!targetTrack.HasValue) return false;
+
+        // Pass 2: stream every Cluster -> SimpleBlock / BlockGroup -> Block for targetTrack
+        src.Position = segContentStart;
+        byte[] blockBuf = new byte[64 * 1024];
+        long totalBytesWritten = 0;
+
+        while (src.Position < segEnd)
+        {
+            long elemStart = src.Position;
+            if (!TryReadElementHeader(src, out uint id, out long size, out bool isUnknown))
+            {
+                break;
+            }
+            if (id == IdCluster)
+            {
+                long clusterEnd = isUnknown ? segEnd : Math.Min(segEnd, src.Position + size);
+                totalBytesWritten += ExtractClusterBlocks(
+                    src,
+                    clusterEnd,
+                    isUnknown,
+                    targetTrack.Value,
+                    dst,
+                    ref blockBuf);
+                if (!isUnknown)
+                {
+                    src.Position = clusterEnd;
+                }
+                continue;
+            }
+            if (isUnknown || size < 0) break;
+            long nextPos = src.Position + size;
+            if (nextPos <= elemStart) break;
+            src.Position = Math.Min(segEnd, nextPos);
+        }
+
+        dst.Flush();
+        return totalBytesWritten > 0;
+    }
+
+    private static TrueHdTrackInfo? ParseTracksForTrueHd(Stream src, long tracksEnd)
+    {
+        while (src.Position < tracksEnd)
+        {
+            long elemStart = src.Position;
+            if (!TryReadElementHeader(src, out uint id, out long size, out bool isUnknown))
+            {
+                break;
+            }
+            long elemEnd = isUnknown ? tracksEnd : Math.Min(tracksEnd, src.Position + size);
+            if (id == IdTrackEntry)
+            {
+                var info = ParseTrackEntry(src, elemEnd);
+                if (info.HasValue) return info;
+            }
+            if (elemEnd <= elemStart) break;
+            src.Position = elemEnd;
+        }
+        return null;
+    }
+
+    private static TrueHdTrackInfo? ParseTrackEntry(Stream src, long entryEnd)
+    {
+        ulong? trackNum = null;
+        string? codecId = null;
+        byte[]? headerStripPrefix = null;
+
+        while (src.Position < entryEnd)
+        {
+            long elemStart = src.Position;
+            if (!TryReadElementHeader(src, out uint id, out long size, out bool isUnknown))
+            {
+                break;
+            }
+            long elemEnd = isUnknown ? entryEnd : Math.Min(entryEnd, src.Position + size);
+            if (!isUnknown && size >= 0 && elemEnd <= entryEnd)
+            {
+                if (id == IdTrackNumber && size >= 1 && size <= 8)
+                {
+                    trackNum = ReadBigEndianUint(src, (int)size);
+                }
+                else if (id == IdCodecId && size >= 1 && size <= 64)
+                {
+                    byte[] codecBytes = new byte[(int)size];
+                    if (ReadExact(src, codecBytes, (int)size))
+                    {
+                        codecId = Encoding.ASCII.GetString(codecBytes).TrimEnd('\0');
+                    }
+                }
+                else if (id == IdContentEncodings)
+                {
+                    headerStripPrefix = ParseContentEncodings(src, elemEnd);
+                }
+            }
+            if (elemEnd <= elemStart) break;
+            src.Position = elemEnd;
+        }
+
+        if (trackNum.HasValue
+            && !string.IsNullOrEmpty(codecId)
+            && (codecId.Equals("A_TRUEHD", StringComparison.OrdinalIgnoreCase)
+                || codecId.Equals("A_MLP", StringComparison.OrdinalIgnoreCase)))
+        {
+            return new TrueHdTrackInfo(trackNum.Value, headerStripPrefix);
+        }
+        return null;
+    }
+
+    private static byte[]? ParseContentEncodings(Stream src, long end)
+    {
+        while (src.Position < end)
+        {
+            long elemStart = src.Position;
+            if (!TryReadElementHeader(src, out uint id, out long size, out bool isUnknown)) break;
+            long elemEnd = isUnknown ? end : Math.Min(end, src.Position + size);
+            if (id == IdContentEncoding)
+            {
+                while (src.Position < elemEnd)
+                {
+                    long subStart = src.Position;
+                    if (!TryReadElementHeader(src, out uint subId, out long subSize, out bool subUnknown)) break;
+                    long subEnd = subUnknown ? elemEnd : Math.Min(elemEnd, src.Position + subSize);
+                    if (subId == IdContentCompression)
+                    {
+                        ulong algo = 0;
+                        byte[]? settings = null;
+                        while (src.Position < subEnd)
+                        {
+                            long cStart = src.Position;
+                            if (!TryReadElementHeader(src, out uint cId, out long cSize, out bool cUnknown)) break;
+                            long cEnd = cUnknown ? subEnd : Math.Min(subEnd, src.Position + cSize);
+                            if (!cUnknown && cSize >= 0 && cEnd <= subEnd)
+                            {
+                                if (cId == IdContentCompAlgo && cSize >= 1 && cSize <= 8)
+                                {
+                                    algo = ReadBigEndianUint(src, (int)cSize);
+                                }
+                                else if (cId == IdContentCompSettings && cSize >= 1 && cSize <= 256)
+                                {
+                                    settings = new byte[(int)cSize];
+                                    if (!ReadExact(src, settings, (int)cSize)) settings = null;
+                                }
+                            }
+                            if (cEnd <= cStart) break;
+                            src.Position = cEnd;
+                        }
+                        if (algo == 3 && settings is { Length: > 0 })
+                        {
+                            return settings;
+                        }
+                    }
+                    if (subEnd <= subStart) break;
+                    src.Position = subEnd;
+                }
+            }
+            if (elemEnd <= elemStart) break;
+            src.Position = elemEnd;
+        }
+        return null;
+    }
+
+    private static long ExtractClusterBlocks(
+        Stream src,
+        long clusterEnd,
+        bool unknownClusterSize,
+        TrueHdTrackInfo track,
+        Stream dst,
+        ref byte[] blockBuf)
+    {
+        long written = 0;
+        while (src.Position < clusterEnd)
+        {
+            long elemStart = src.Position;
+            if (!TryReadElementHeader(src, out uint id, out long size, out bool isUnknown))
+            {
+                break;
+            }
+            // If this cluster had unknown size, a new top-level Segment child (e.g. another Cluster)
+            // terminates the current cluster — rewind so the outer loop handles it.
+            if (unknownClusterSize && (id == IdCluster || id == IdTracks || id == IdSegment))
+            {
+                src.Position = elemStart;
+                break;
+            }
+            long elemEnd = isUnknown ? clusterEnd : Math.Min(clusterEnd, src.Position + size);
+
+            if (id == IdSimpleBlock && !isUnknown && size > 4 && size <= 16 * 1024 * 1024)
+            {
+                written += ProcessBlock(src, (int)size, track, dst, ref blockBuf);
+            }
+            else if (id == IdBlockGroup)
+            {
+                while (src.Position < elemEnd)
+                {
+                    long bgStart = src.Position;
+                    if (!TryReadElementHeader(src, out uint bgId, out long bgSize, out bool bgUnknown)) break;
+                    long bgEnd = bgUnknown ? elemEnd : Math.Min(elemEnd, src.Position + bgSize);
+                    if (bgId == IdBlock && !bgUnknown && bgSize > 4 && bgSize <= 16 * 1024 * 1024)
+                    {
+                        written += ProcessBlock(src, (int)bgSize, track, dst, ref blockBuf);
+                    }
+                    if (bgEnd <= bgStart) break;
+                    src.Position = bgEnd;
+                }
+            }
+
+            if (elemEnd <= elemStart) break;
+            src.Position = elemEnd;
+        }
+        return written;
+    }
+
+    private static long ProcessBlock(
+        Stream src,
+        int blockSize,
+        TrueHdTrackInfo track,
+        Stream dst,
+        ref byte[] blockBuf)
+    {
+        if (blockBuf.Length < blockSize)
+        {
+            blockBuf = new byte[Math.Max(blockSize, blockBuf.Length * 2)];
+        }
+        if (!ReadExact(src, blockBuf, blockSize)) return 0;
+
+        int pos = 0;
+        if (!TryReadVintFromSpan(blockBuf.AsSpan(0, blockSize), ref pos, out ulong trackNum, out _))
+        {
+            return 0;
+        }
+        if (trackNum != track.TrackNumber) return 0;
+
+        // Skip 2-byte relative timecode + read 1-byte flags
+        if (pos + 3 > blockSize) return 0;
+        byte flags = blockBuf[pos + 2];
+        pos += 3;
+
+        int lacing = (flags >> 1) & 0x03;
+        byte[]? prefix = track.HeaderStripPrefix;
+        long bytesWritten = 0;
+
+        if (lacing == 0)
+        {
+            // No lacing: single frame
+            int frameLen = blockSize - pos;
+            if (frameLen > 0)
+            {
+                bytesWritten += WriteFrame(dst, prefix, blockBuf, pos, frameLen);
+            }
+            return bytesWritten;
+        }
+
+        if (pos >= blockSize) return 0;
+        int frameCount = blockBuf[pos++] + 1;
+
+        if (lacing == 1)
+        {
+            // Xiph lacing
+            int[] sizes = new int[frameCount];
+            int totalSpecified = 0;
+            for (int i = 0; i < frameCount - 1; i++)
+            {
+                int fSize = 0;
+                while (pos < blockSize)
+                {
+                    byte b = blockBuf[pos++];
+                    fSize += b;
+                    if (b < 255) break;
+                }
+                sizes[i] = fSize;
+                totalSpecified += fSize;
+            }
+            int remaining = blockSize - pos;
+            if (totalSpecified > remaining) return 0;
+            sizes[frameCount - 1] = remaining - totalSpecified;
+
+            for (int i = 0; i < frameCount; i++)
+            {
+                if (sizes[i] > 0 && pos + sizes[i] <= blockSize)
+                {
+                    bytesWritten += WriteFrame(dst, prefix, blockBuf, pos, sizes[i]);
+                    pos += sizes[i];
+                }
+            }
+            return bytesWritten;
+        }
+
+        if (lacing == 2)
+        {
+            // Fixed-size lacing
+            int remaining = blockSize - pos;
+            if (frameCount <= 0 || remaining % frameCount != 0) return 0;
+            int eachSize = remaining / frameCount;
+            for (int i = 0; i < frameCount; i++)
+            {
+                if (eachSize > 0)
+                {
+                    bytesWritten += WriteFrame(dst, prefix, blockBuf, pos, eachSize);
+                    pos += eachSize;
+                }
+            }
+            return bytesWritten;
+        }
+
+        // Lacing == 3: EBML lacing
+        {
+            int[] sizes = new int[frameCount];
+            var span = blockBuf.AsSpan(0, blockSize);
+            if (!TryReadVintFromSpan(span, ref pos, out ulong firstSize, out _)) return 0;
+            sizes[0] = (int)firstSize;
+            long prevSize = (long)firstSize;
+            long totalSpecified = prevSize;
+
+            for (int i = 1; i < frameCount - 1; i++)
+            {
+                if (!TryReadVintFromSpan(span, ref pos, out ulong rawDelta, out int vintLen)) return 0;
+                long bias = (1L << (7 * vintLen - 1)) - 1;
+                long curSize = prevSize + ((long)rawDelta - bias);
+                if (curSize < 0) return 0;
+                sizes[i] = (int)curSize;
+                prevSize = curSize;
+                totalSpecified += curSize;
+            }
+
+            int remaining = blockSize - pos;
+            if (totalSpecified > remaining) return 0;
+            sizes[frameCount - 1] = remaining - (int)totalSpecified;
+
+            for (int i = 0; i < frameCount; i++)
+            {
+                if (sizes[i] > 0 && pos + sizes[i] <= blockSize)
+                {
+                    bytesWritten += WriteFrame(dst, prefix, blockBuf, pos, sizes[i]);
+                    pos += sizes[i];
+                }
+            }
+            return bytesWritten;
+        }
+    }
+
+    private static long WriteFrame(Stream dst, byte[]? prefix, byte[] buf, int offset, int count)
+    {
+        long n = 0;
+        if (prefix is { Length: > 0 })
+        {
+            dst.Write(prefix, 0, prefix.Length);
+            n += prefix.Length;
+        }
+        dst.Write(buf, offset, count);
+        return n + count;
+    }
+
+    private static bool TryReadElementHeader(Stream src, out uint id, out long size, out bool isUnknownSize)
+    {
+        id = 0;
+        size = 0;
+        isUnknownSize = false;
+
+        int first = src.ReadByte();
+        if (first < 0) return false;
+        int idLen = CountVintLength((byte)first);
+        if (idLen < 1 || idLen > 4) return false;
+
+        uint rawId = (uint)first;
+        for (int i = 1; i < idLen; i++)
+        {
+            int b = src.ReadByte();
+            if (b < 0) return false;
+            rawId = (rawId << 8) | (uint)b;
+        }
+        id = rawId;
+
+        int sizeFirst = src.ReadByte();
+        if (sizeFirst < 0) return false;
+        int sizeLen = CountVintLength((byte)sizeFirst);
+        if (sizeLen < 1 || sizeLen > 8) return false;
+
+        byte mask = (byte)(0xFF >> sizeLen);
+        ulong val = (ulong)(sizeFirst & mask);
+        ulong allOnes = mask;
+        for (int i = 1; i < sizeLen; i++)
+        {
+            int b = src.ReadByte();
+            if (b < 0) return false;
+            val = (val << 8) | (uint)b;
+            allOnes = (allOnes << 8) | 0xFF;
+        }
+
+        if (val == allOnes)
+        {
+            isUnknownSize = true;
+            size = -1;
+        }
+        else
+        {
+            size = (long)val;
+        }
+        return true;
+    }
+
+    private static bool TryReadVintFromSpan(ReadOnlySpan<byte> data, ref int pos, out ulong value, out int length)
+    {
+        value = 0;
+        length = 0;
+        if (pos >= data.Length) return false;
+        byte first = data[pos];
+        length = CountVintLength(first);
+        if (length < 1 || length > 8 || pos + length > data.Length) return false;
+
+        byte mask = (byte)(0xFF >> length);
+        ulong val = (ulong)(first & mask);
+        for (int i = 1; i < length; i++)
+        {
+            val = (val << 8) | data[pos + i];
+        }
+        pos += length;
+        value = val;
+        return true;
+    }
+
+    private static int CountVintLength(byte first)
+    {
+        if (first == 0) return 0;
+        int len = 1;
+        byte mask = 0x80;
+        while ((first & mask) == 0 && len <= 8)
+        {
+            mask >>= 1;
+            len++;
+        }
+        return len;
+    }
+
+    private static ulong ReadBigEndianUint(Stream src, int count)
+    {
+        ulong val = 0;
+        for (int i = 0; i < count; i++)
+        {
+            int b = src.ReadByte();
+            if (b < 0) break;
+            val = (val << 8) | (uint)b;
+        }
+        return val;
+    }
+
+    private static bool ReadExact(Stream stream, byte[] buffer, int count)
+    {
+        int total = 0;
+        while (total < count)
+        {
+            int n = stream.Read(buffer, total, count - total);
+            if (n <= 0) return false;
+            total += n;
+        }
+        return true;
+    }
 }
 
 internal sealed class DecoderSession : IDisposable
@@ -153,7 +736,7 @@ internal sealed class DecoderSession : IDisposable
     {
         string truehddPath = ResolveTruehddPath()
             ?? throw new InvalidOperationException(
-                "Dolby TrueHD Atmos playback requires 'truehdd' (install via: cargo install truehdd)");
+                "Dolby TrueHD Atmos decoder ('truehdd') was not found alongside the application binaries.");
 
         string workDir = CreateTempWorkDir();
         try
@@ -189,16 +772,47 @@ internal sealed class DecoderSession : IDisposable
         }
     }
 
-    private static string? ResolveTruehddPath()
+    internal static string[] GetTruehddCandidateNames(bool isWindows, bool isMacOs, Architecture arch)
     {
-        string[] sidecarNames = OperatingSystem.IsWindows()
-            ? new[] { "truehdd.exe", "truehdd" }
-            : new[] { "truehdd", "truehdd-aarch64-apple-darwin", "truehdd-x86_64-apple-darwin", "truehdd.exe" };
+        if (isWindows)
+        {
+            return new[] { "truehdd-x86_64-pc-windows-msvc.exe", "truehdd.exe", "truehdd" };
+        }
+        if (isMacOs)
+        {
+            return arch == Architecture.Arm64
+                ? new[] { "truehdd-aarch64-apple-darwin", "truehdd", "truehdd-x86_64-apple-darwin" }
+                : new[] { "truehdd-x86_64-apple-darwin", "truehdd", "truehdd-aarch64-apple-darwin" };
+        }
+        return new[] { "truehdd-x86_64-unknown-linux-gnu", "truehdd" };
+    }
+
+    internal static string? ResolveTruehddPath()
+    {
+        string? explicitEnv = Environment.GetEnvironmentVariable("VOID_TRUEHDD_BIN");
+        if (!string.IsNullOrWhiteSpace(explicitEnv) && File.Exists(explicitEnv))
+        {
+            return explicitEnv;
+        }
+
+        string[] sidecarNames = GetTruehddCandidateNames(
+            OperatingSystem.IsWindows(),
+            OperatingSystem.IsMacOS(),
+            RuntimeInformation.ProcessArchitecture);
 
         var searchDirs = new List<string>();
         string? processDir = Path.GetDirectoryName(Environment.ProcessPath);
-        if (!string.IsNullOrEmpty(processDir)) searchDirs.Add(processDir);
-        if (!string.IsNullOrEmpty(AppContext.BaseDirectory)) searchDirs.Add(AppContext.BaseDirectory);
+        if (!string.IsNullOrEmpty(processDir))
+        {
+            searchDirs.Add(processDir);
+            searchDirs.Add(Path.GetFullPath(Path.Combine(processDir, "..", "Helpers")));
+            searchDirs.Add(Path.GetFullPath(Path.Combine(processDir, "..", "Resources")));
+        }
+        if (!string.IsNullOrEmpty(AppContext.BaseDirectory)
+            && !searchDirs.Contains(AppContext.BaseDirectory, StringComparer.Ordinal))
+        {
+            searchDirs.Add(AppContext.BaseDirectory);
+        }
 
         foreach (string dir in searchDirs)
         {
@@ -209,6 +823,7 @@ internal sealed class DecoderSession : IDisposable
             }
         }
 
+        // Developer fallback: ~/.cargo/bin, Homebrew, /usr/local/bin, and PATH
         string exeName = OperatingSystem.IsWindows() ? "truehdd.exe" : "truehdd";
         string? home = Environment.GetEnvironmentVariable("HOME");
         if (string.IsNullOrEmpty(home))
@@ -273,6 +888,25 @@ internal sealed class DecoderSession : IDisposable
     private static void ExtractTrueHdElementaryStream(string containerPath, string outputThdPath)
     {
         var sw = Stopwatch.StartNew();
+
+        // 1. Primary (zero external dependencies): pure-C# streaming Matroska EBML demuxer
+        try
+        {
+            if (MatroskaTrueHdDemuxer.TryExtract(containerPath, outputThdPath)
+                && FileContainsTrueHdSync(outputThdPath))
+            {
+                Console.Error.WriteLine(
+                    $"[cavern-sidecar] extracted raw TrueHD stream via built-in Matroska demuxer ({new FileInfo(outputThdPath).Length} bytes) in {sw.ElapsedMilliseconds}ms");
+                return;
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[cavern-sidecar] built-in Matroska demux note: {ex.Message}");
+        }
+        TryDeleteFile(outputThdPath);
+
+        // 2. Secondary (zero external dependencies): Cavern.Format container reader (e.g. MP4 mlpa)
         bool extracted = false;
         try
         {
@@ -306,21 +940,25 @@ internal sealed class DecoderSession : IDisposable
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine($"[cavern-sidecar] Cavern Matroska demux fallback to ffmpeg: {ex.Message}");
+            Console.Error.WriteLine($"[cavern-sidecar] Cavern container demux note: {ex.Message}");
             extracted = false;
         }
 
         if (extracted && FileContainsTrueHdSync(outputThdPath))
         {
             Console.Error.WriteLine(
-                $"[cavern-sidecar] extracted raw TrueHD stream ({new FileInfo(outputThdPath).Length} bytes) in {sw.ElapsedMilliseconds}ms");
+                $"[cavern-sidecar] extracted raw TrueHD stream via Cavern demuxer ({new FileInfo(outputThdPath).Length} bytes) in {sw.ElapsedMilliseconds}ms");
             return;
         }
 
+        // 3. Optional last-resort fallback: ffmpeg if installed on the system (never required)
         TryDeleteFile(outputThdPath);
-        string ffmpegPath = ResolveFfmpegPath()
-            ?? throw new InvalidOperationException(
-                "Failed to extract TrueHD elementary stream from Matroska container and 'ffmpeg' was not found.");
+        string? ffmpegPath = ResolveFfmpegPath();
+        if (string.IsNullOrEmpty(ffmpegPath))
+        {
+            throw new InvalidDataException(
+                "Could not extract a valid TrueHD elementary stream from the container.");
+        }
 
         var psi = new ProcessStartInfo
         {
@@ -346,10 +984,10 @@ internal sealed class DecoderSession : IDisposable
         RunExternalProcess(psi, "ffmpeg", GetTrueHdTimeoutMs());
         if (!File.Exists(outputThdPath) || new FileInfo(outputThdPath).Length == 0)
         {
-            throw new InvalidDataException("ffmpeg extracted 0 bytes from TrueHD Matroska container.");
+            throw new InvalidDataException("ffmpeg extracted 0 bytes from TrueHD container.");
         }
         Console.Error.WriteLine(
-            $"[cavern-sidecar] extracted raw TrueHD stream via ffmpeg ({new FileInfo(outputThdPath).Length} bytes) in {sw.ElapsedMilliseconds}ms");
+            $"[cavern-sidecar] extracted raw TrueHD stream via optional ffmpeg fallback ({new FileInfo(outputThdPath).Length} bytes) in {sw.ElapsedMilliseconds}ms");
     }
 
     private static void RunTruehddDecode(string truehddPath, string rawThdPath, string masterPrefix)
@@ -1370,8 +2008,26 @@ internal static class Program
                 }
             }
 
+            if (!VerifyMatroskaTrueHdDemuxSelfTest())
+            {
+                Console.Error.WriteLine("[cavern-sidecar] self-test FAILED: pure-C# Matroska TrueHD extraction check failed.");
+                return 1;
+            }
+
+            // Verify bundled truehdd candidate ordering across macOS, Windows, and Linux
+            var macArm = DecoderSession.GetTruehddCandidateNames(isWindows: false, isMacOs: true, Architecture.Arm64);
+            var winX64 = DecoderSession.GetTruehddCandidateNames(isWindows: true, isMacOs: false, Architecture.X64);
+            var linX64 = DecoderSession.GetTruehddCandidateNames(isWindows: false, isMacOs: false, Architecture.X64);
+            if (macArm[0] != "truehdd-aarch64-apple-darwin"
+                || winX64[0] != "truehdd-x86_64-pc-windows-msvc.exe"
+                || linX64[0] != "truehdd-x86_64-unknown-linux-gnu")
+            {
+                Console.Error.WriteLine("[cavern-sidecar] self-test FAILED: unexpected truehdd platform candidate order.");
+                return 1;
+            }
+
             Console.Error.WriteLine(
-                $"[cavern-sidecar] self-test OK: Cavern {Listener.Version}, verified finite bounded stereo & binaural PCM.");
+                $"[cavern-sidecar] self-test OK: Cavern {Listener.Version}, verified stereo/binaural PCM, zero-ffmpeg Matroska TrueHD demux (no/Xiph/fixed/EBML lacing), and bundled truehdd resolution.");
             return 0;
         }
         catch (Exception ex)
@@ -1379,6 +2035,84 @@ internal static class Program
             Console.Error.WriteLine($"[cavern-sidecar] self-test FAILED: {ex}");
             return 1;
         }
+    }
+
+    private static bool VerifyMatroskaTrueHdDemuxSelfTest()
+    {
+        static byte[] MakeElem(uint id, byte[] payload)
+        {
+            using var ms = new MemoryStream();
+            if (id > 0xFFFFFF) ms.WriteByte((byte)(id >> 24));
+            if (id > 0xFFFF) ms.WriteByte((byte)(id >> 16));
+            if (id > 0xFF) ms.WriteByte((byte)(id >> 8));
+            ms.WriteByte((byte)id);
+            int len = payload.Length;
+            if (len < 127)
+            {
+                ms.WriteByte((byte)(0x80 | len));
+            }
+            else
+            {
+                ms.WriteByte((byte)(0x40 | ((len >> 8) & 0x3F)));
+                ms.WriteByte((byte)(len & 0xFF));
+            }
+            ms.Write(payload, 0, payload.Length);
+            return ms.ToArray();
+        }
+
+        static byte[] Concat(params byte[][] parts)
+        {
+            int total = 0;
+            foreach (var p in parts) total += p.Length;
+            byte[] res = new byte[total];
+            int off = 0;
+            foreach (var p in parts)
+            {
+                Buffer.BlockCopy(p, 0, res, off, p.Length);
+                off += p.Length;
+            }
+            return res;
+        }
+
+        // Track 1: decoy A_FLAC, Track 2: target A_TRUEHD
+        byte[] track1 = MakeElem(0xAE, Concat(
+            MakeElem(0xD7, new byte[] { 1 }),
+            MakeElem(0x86, Encoding.ASCII.GetBytes("A_FLAC"))));
+        byte[] track2 = MakeElem(0xAE, Concat(
+            MakeElem(0xD7, new byte[] { 2 }),
+            MakeElem(0x86, Encoding.ASCII.GetBytes("A_TRUEHD"))));
+        byte[] tracks = MakeElem(0x1654AE6B, Concat(track1, track2));
+
+        // 7 synthetic TrueHD frames (first carries major syncword 0xF8 0x72 0x6F 0xBA)
+        byte[] f1 = { 0x00, 0x0A, 0x11, 0x22, 0xF8, 0x72, 0x6F, 0xBA, 0x00, 0x01 };
+        byte[] f2 = { 0xA1, 0xA2, 0xA3, 0xA4 };
+        byte[] f3 = { 0xB1, 0xB2, 0xB3, 0xB4, 0xB5 };
+        byte[] f4 = { 0xC1, 0xC2, 0xC3 };
+        byte[] f5 = { 0xD1, 0xD2, 0xD3 };
+        byte[] f6 = { 0xE1, 0xE2, 0xE3, 0xE4 };
+        byte[] f7 = { 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6 };
+
+        // Decoy Track 1 SimpleBlock (must be ignored)
+        byte[] decoyBlock = MakeElem(0xA3, Concat(new byte[] { 0x81, 0x00, 0x00, 0x00 }, new byte[] { 0xDE, 0xAD }));
+        // Track 2 SimpleBlock (no lacing): f1
+        byte[] sbNoLace = MakeElem(0xA3, Concat(new byte[] { 0x82, 0x00, 0x00, 0x00 }, f1));
+        // Track 2 SimpleBlock (Xiph lacing, flags=0x02): f2 (4 bytes), f3 (5 bytes)
+        byte[] sbXiph = MakeElem(0xA3, Concat(new byte[] { 0x82, 0x00, 0x01, 0x02, 0x01, 0x04 }, f2, f3));
+        // Track 2 BlockGroup -> Block (Fixed-size lacing, flags=0x04): f4 (3 bytes), f5 (3 bytes)
+        byte[] bgFixed = MakeElem(0xA0, MakeElem(0xA1, Concat(new byte[] { 0x82, 0x00, 0x02, 0x04, 0x01 }, f4, f5)));
+        // Track 2 SimpleBlock (EBML lacing, flags=0x06): f6 (4 bytes -> VINT 0x84), f7 (6 bytes)
+        byte[] sbEbml = MakeElem(0xA3, Concat(new byte[] { 0x82, 0x00, 0x03, 0x06, 0x01, 0x84 }, f6, f7));
+
+        byte[] cluster = MakeElem(0x1F43B675, Concat(decoyBlock, sbNoLace, sbXiph, bgFixed, sbEbml));
+        byte[] ebmlHeader = MakeElem(0x1A45DFA3, MakeElem(0x4282, Encoding.ASCII.GetBytes("matroska")));
+        byte[] segment = MakeElem(0x18538067, Concat(tracks, cluster));
+        byte[] mkaBytes = Concat(ebmlHeader, segment);
+
+        byte[] expected = Concat(f1, f2, f3, f4, f5, f6, f7);
+        using var src = new MemoryStream(mkaBytes);
+        using var dst = new MemoryStream();
+        if (!MatroskaTrueHdDemuxer.TryExtract(src, dst)) return false;
+        return dst.ToArray().AsSpan().SequenceEqual(expected);
     }
 
     private static void WriteMetadata(

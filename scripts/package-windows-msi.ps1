@@ -65,20 +65,41 @@ try {
   $escConfig = [System.Security.SecurityElement]::Escape($configPath)
   $escIcon = [System.Security.SecurityElement]::Escape($iconPath)
 
+  $sidecarPaths = @()
+  if (-not [string]::IsNullOrWhiteSpace($env:SIDECAR_DIR) -and (Test-Path -LiteralPath $env:SIDECAR_DIR)) {
+    $sidecarPaths += Get-ChildItem -LiteralPath $env:SIDECAR_DIR -File | Where-Object {
+      $_.Name -like 'cavern-*' -or $_.Name -like 'truehdd*'
+    } | Select-Object -ExpandProperty FullName
+  } elseif (-not [string]::IsNullOrWhiteSpace($env:SIDECAR_BINARY_PATH) -and (Test-Path -LiteralPath $env:SIDECAR_BINARY_PATH)) {
+    $sidecarPaths += $env:SIDECAR_BINARY_PATH
+  }
+
   $sidecarFeatureRef = ''
   $sidecarComponentXml = ''
-  if (-not [string]::IsNullOrWhiteSpace($env:SIDECAR_BINARY_PATH) -and (Test-Path -LiteralPath $env:SIDECAR_BINARY_PATH)) {
-    $sidecarName = Split-Path -Leaf $env:SIDECAR_BINARY_PATH
+  $sidecarIdx = 0
+  foreach ($sidecarSrc in $sidecarPaths) {
+    $sidecarIdx++
+    $sidecarName = Split-Path -Leaf $sidecarSrc
     $sidecarStagedPath = Join-Path $tempDir $sidecarName
-    Copy-Item -Force $env:SIDECAR_BINARY_PATH $sidecarStagedPath
+    Copy-Item -Force $sidecarSrc $sidecarStagedPath
     $escSidecarPath = [System.Security.SecurityElement]::Escape($sidecarStagedPath)
     $escSidecarName = [System.Security.SecurityElement]::Escape($sidecarName)
-    $sidecarFeatureRef = "`n      <ComponentRef Id=`"SidecarComponent`" />"
-    $sidecarComponentXml = @"
+    $compId = "SidecarComponent$sidecarIdx"
+    $fileId = "SidecarExeFile$sidecarIdx"
+    $regId = "RegSidecarVal$sidecarIdx"
+    $regName = "AudioSidecar$sidecarIdx"
+    $md5Sidecar = [System.Security.Cryptography.MD5]::Create()
+    try {
+      $compGuid = [Guid]::new($md5Sidecar.ComputeHash([Text.Encoding]::UTF8.GetBytes("${appSlug}:sidecar:${sidecarName}"))).ToString().ToUpperInvariant()
+    } finally {
+      $md5Sidecar.Dispose()
+    }
+    $sidecarFeatureRef += "`n      <ComponentRef Id=`"$compId`" />"
+    $sidecarComponentXml += @"
 
-      <Component Id="SidecarComponent" Guid="$sidecarCompGuid" Win64="yes">
-        <File Id="SidecarExeFile" Source="$escSidecarPath" Name="$escSidecarName" />
-        <RegistryValue Id="RegSidecarVal" Root="HKCU" Key="Software\VOID Engine\$escAppSlug" Name="AudioSidecar" Type="integer" Value="1" KeyPath="yes" />
+      <Component Id="$compId" Guid="$compGuid" Win64="yes">
+        <File Id="$fileId" Source="$escSidecarPath" Name="$escSidecarName" />
+        <RegistryValue Id="$regId" Root="HKCU" Key="Software\VOID Engine\$escAppSlug" Name="$regName" Type="integer" Value="1" KeyPath="yes" />
       </Component>
 "@
   }

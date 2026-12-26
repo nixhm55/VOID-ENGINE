@@ -22,6 +22,15 @@ mkdir -p "$stage/DEBIAN" "$stage/usr/bin" "$stage/usr/share/applications" \
   "$stage/usr/share/icons/hicolor/512x512/apps" "$(dirname "$output")"
 install -m 0755 "$binary" "$stage/usr/bin/$app_slug"
 install -m 0644 void.json "$stage/usr/bin/$app_slug.json"
+if [[ -n "${SIDECAR_DIR:-}" && -d "$SIDECAR_DIR" ]]; then
+  shopt -s nullglob
+  for sidecar_src in "${SIDECAR_DIR}"/cavern-* "${SIDECAR_DIR}"/truehdd-*; do
+    if [[ -f "$sidecar_src" ]]; then
+      install -m 0755 "$sidecar_src" "$stage/usr/bin/$(basename "$sidecar_src")"
+    fi
+  done
+  shopt -u nullglob
+fi
 install -m 0644 branding/icon.png "$stage/usr/share/pixmaps/$app_slug.png"
 install -m 0644 branding/icon.png "$stage/usr/share/icons/hicolor/256x256/apps/$app_slug.png"
 install -m 0644 branding/icon.png "$stage/usr/share/icons/hicolor/512x512/apps/$app_slug.png"

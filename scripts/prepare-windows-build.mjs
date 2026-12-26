@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import path from 'node:path';
 
 const tasks = [
   ['Configure app metadata', 'scripts/configure-build.mjs', process.env, false],
@@ -19,7 +20,23 @@ if (process.env.MASTER_TEMPLATE_MSI_ASSET && process.env.MASTER_TEMPLATE_MSI_OUT
   ]);
 }
 
-if (process.env.MASTER_SIDECAR_ASSET && process.env.MASTER_SIDECAR_OUTPUT) {
+if (process.env.MASTER_SIDECAR_ASSETS && process.env.MASTER_SIDECAR_DIR) {
+  const sidecars = process.env.MASTER_SIDECAR_ASSETS.split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const asset of sidecars) {
+    tasks.push([
+      `Download Windows audio sidecar (${asset})`,
+      'scripts/download-master-binary.mjs',
+      {
+        ...process.env,
+        MASTER_BINARY_ASSET: asset,
+        MASTER_BINARY_OUTPUT: path.join(process.env.MASTER_SIDECAR_DIR, asset),
+      },
+      false,
+    ]);
+  }
+} else if (process.env.MASTER_SIDECAR_ASSET && process.env.MASTER_SIDECAR_OUTPUT) {
   tasks.push([
     `Download Windows audio sidecar (${process.env.MASTER_SIDECAR_ASSET})`,
     'scripts/download-master-binary.mjs',

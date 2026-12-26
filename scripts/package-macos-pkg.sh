@@ -227,7 +227,7 @@ PY
 has_sidecars=0
 if [[ "$engine_profile" == "max" && -n "$sidecar_dir" && -d "$sidecar_dir" ]]; then
   shopt -s nullglob
-  for sidecar_src in "${sidecar_dir}"/cavern-*; do
+  for sidecar_src in "${sidecar_dir}"/cavern-* "${sidecar_dir}"/truehdd-*; do
     if [[ -f "$sidecar_src" ]]; then
       sidecar_dst="${contents}/MacOS/$(basename "$sidecar_src")"
       cp "$sidecar_src" "$sidecar_dst"
