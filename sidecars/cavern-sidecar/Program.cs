@@ -79,8 +79,88 @@ internal sealed class DecoderSession : IDisposable
             throw new FileNotFoundException($"Audio file not found: {path}", path);
         }
 
-        var reader = AudioReader.Open(path);
-        return InitializeReader(reader, ownedStream: null, tempPath: null);
+        var (reader, ownedStream) = OpenReaderForPath(path);
+        return InitializeReader(reader, ownedStream: ownedStream, tempPath: null);
+    }
+
+    private static (AudioReader Reader, Stream? OwnedStream) OpenReaderForPath(string path)
+    {
+        string ext = Path.GetExtension(path);
+        bool isRawTrueHdExt = ext.Equals(".thd", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".mlp", StringComparison.OrdinalIgnoreCase);
+
+        if (isRawTrueHdExt || FileStartsWithTrueHdSync(path))
+        {
+            var fs = new FileStream(
+                path,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.Read,
+                bufferSize: 64 * 1024,
+                FileOptions.SequentialScan);
+            try
+            {
+                return (new MeridianLosslessPackingReader(fs), fs);
+            }
+            catch
+            {
+                fs.Dispose();
+                throw;
+            }
+        }
+
+        return (AudioReader.Open(path), null);
+    }
+
+    private static AudioReader OpenReaderForStream(Stream stream)
+    {
+        if (StreamStartsWithTrueHdSync(stream))
+        {
+            return new MeridianLosslessPackingReader(stream);
+        }
+        return AudioReader.Open(stream);
+    }
+
+    private static bool FileStartsWithTrueHdSync(string path)
+    {
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            return StreamStartsWithTrueHdSync(fs);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool StreamStartsWithTrueHdSync(Stream stream)
+    {
+        if (!stream.CanSeek)
+        {
+            return false;
+        }
+        long savedPos = stream.Position;
+        try
+        {
+            Span<byte> head = stackalloc byte[12];
+            int n = stream.Read(head);
+            return n >= 8 && IsTrueHdOrMlpSync(head);
+        }
+        finally
+        {
+            stream.Position = savedPos;
+        }
+    }
+
+    private static bool IsTrueHdOrMlpSync(ReadOnlySpan<byte> data)
+    {
+        // Major syncword at offset 4: 0xF8 0x72 0x6F 0xBA (TrueHD / FBA) or 0xBB (MLP / FBB)
+        return data.Length >= 8
+            && data[4] == 0xF8
+            && data[5] == 0x72
+            && data[6] == 0x6F
+            && (data[7] == 0xBA || data[7] == 0xBB);
     }
 
     public void BeginChunkedInput(long expectedBytes)
@@ -128,7 +208,7 @@ internal sealed class DecoderSession : IDisposable
 
         try
         {
-            var reader = AudioReader.Open(stream);
+            var reader = OpenReaderForStream(stream);
             return InitializeReader(reader, ownedStream: stream, tempPath: tempPath);
         }
         catch
@@ -149,20 +229,21 @@ internal sealed class DecoderSession : IDisposable
             reader.ReadHeader();
             var renderer = reader.GetRenderer();
 
-            // Some MP4/M4A E-AC-3 files (including fragmented HLS MP4s) opened via
-            // AudioTrackReader leave renderer.Objects empty. Extract verified E-AC-3
-            // syncframes into EnhancedAC3Reader directly.
+            // Some containerized MP4/M4A (E-AC-3) or Matroska (TrueHD/E-AC-3) streams
+            // opened via AudioTrackReader leave renderer.Objects empty. Extract verified
+            // elementary stream frames into EnhancedAC3Reader or MeridianLosslessPackingReader.
             if ((renderer.Objects is null || renderer.Objects.Count == 0) && reader is AudioTrackReader trackReader)
             {
                 string? sourcePath = reader.Path;
-                var ec3Temp = Path.Combine(Path.GetTempPath(), $"void-cavern-ec3-{Guid.NewGuid():N}.ec3");
-                var ec3Stream = new FileStream(
-                    ec3Temp,
+                var esTemp = Path.Combine(Path.GetTempPath(), $"void-cavern-es-{Guid.NewGuid():N}.bin");
+                var esStream = new FileStream(
+                    esTemp,
                     FileMode.Create,
                     FileAccess.ReadWrite,
                     FileShare.None,
                     bufferSize: 64 * 1024,
                     FileOptions.SequentialScan);
+                bool extractedTrueHd = false;
                 try
                 {
                     var container = trackReader.Source;
@@ -173,20 +254,26 @@ internal sealed class DecoderSession : IDisposable
                         while (track.IsNextBlockAvailable())
                         {
                             byte[] block = track.ReadNextBlock();
-                            if (block is { Length: >= 8 } && block[0] == 0x0B && block[1] == 0x77)
+                            if (block is not { Length: >= 8 }) continue;
+                            if (block[0] == 0x0B && block[1] == 0x77)
                             {
-                                ec3Stream.Write(block, 0, block.Length);
+                                esStream.Write(block, 0, block.Length);
+                            }
+                            else if (IsTrueHdOrMlpSync(block) || extractedTrueHd)
+                            {
+                                extractedTrueHd = true;
+                                esStream.Write(block, 0, block.Length);
                             }
                         }
                     }
 
                     // Fallback: scan MP4 mdat box(es) strictly for validated E-AC-3 syncframes (0x0B 0x77).
-                    if (ec3Stream.Length == 0)
+                    if (esStream.Length == 0)
                     {
                         if (ownedStream is not null && ownedStream.CanSeek)
                         {
                             ownedStream.Position = 0;
-                            ExtractValidatedEc3FromMp4(ownedStream, ec3Stream);
+                            ExtractValidatedEc3FromMp4(ownedStream, esStream);
                         }
                         else if (!string.IsNullOrEmpty(sourcePath) && File.Exists(sourcePath))
                         {
@@ -197,31 +284,33 @@ internal sealed class DecoderSession : IDisposable
                                 FileShare.Read,
                                 bufferSize: 64 * 1024,
                                 FileOptions.SequentialScan);
-                            ExtractValidatedEc3FromMp4(srcFs, ec3Stream);
+                            ExtractValidatedEc3FromMp4(srcFs, esStream);
                         }
                     }
 
-                    ec3Stream.Flush();
-                    if (ec3Stream.Length == 0)
+                    esStream.Flush();
+                    if (esStream.Length == 0)
                     {
-                        throw new InvalidDataException("MP4 container did not yield any valid E-AC-3 syncframes.");
+                        throw new InvalidDataException("Container did not yield any valid E-AC-3 or TrueHD frames.");
                     }
-                    ec3Stream.Position = 0;
+                    esStream.Position = 0;
 
                     reader.Dispose();
                     ownedStream?.Dispose();
                     TryDeleteFile(tempPath);
 
-                    reader = new EnhancedAC3Reader(ec3Stream);
-                    ownedStream = ec3Stream;
-                    tempPath = ec3Temp;
+                    reader = extractedTrueHd
+                        ? new MeridianLosslessPackingReader(esStream)
+                        : new EnhancedAC3Reader(esStream);
+                    ownedStream = esStream;
+                    tempPath = esTemp;
                     reader.ReadHeader();
                     renderer = reader.GetRenderer();
                 }
                 catch
                 {
-                    ec3Stream.Dispose();
-                    TryDeleteFile(ec3Temp);
+                    esStream.Dispose();
+                    TryDeleteFile(esTemp);
                     throw;
                 }
             }

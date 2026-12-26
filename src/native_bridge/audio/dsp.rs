@@ -412,13 +412,13 @@ impl StereoResampler {
             return;
         }
 
-        // Scale kernel half-width with downsampling factor so anti-aliasing cutoff
-        // stays sharp (flat 0..20 kHz, >90 dB stopband before output Nyquist).
+        // Scale kernel half-width cleanly up to 16x DXD downsampling (352.8k/384k/768k -> 44.1k/48k)
+        // so anti-aliasing stays sharp (>89 dB stopband before output Nyquist) with low CPU cost.
         let down_scale = self.ratio.max(1.0);
-        let half_taps = ((16.0 * down_scale).ceil() as usize).clamp(16, 64);
+        let half_taps = ((16.0 * down_scale).ceil() as usize).clamp(16, 256);
         let total_taps = half_taps * 2;
         let fc = if in_sr > out_sr {
-            (0.455 / down_scale).clamp(0.01, 0.455)
+            (0.455 / down_scale).clamp(0.005, 0.455)
         } else {
             0.455
         };
@@ -677,6 +677,92 @@ mod tests {
             assert!(
                 snr > 75.0,
                 "{in_rate}->{out_rate}: expected SNR > 75 dB, got {snr:.1} dB"
+            );
+        }
+    }
+
+    #[test]
+    fn resampler_preserves_pitch_and_duration_for_dxd_ultrahires() {
+        for (in_rate, out_rate) in [
+            (352_800u32, 44_100u32),
+            (384_000u32, 48_000u32),
+            (768_000u32, 48_000u32),
+        ] {
+            let mut resampler = StereoResampler::new(in_rate, out_rate);
+            assert!(resampler.is_active());
+
+            let duration_sec = 0.15f64;
+            let in_frames = (in_rate as f64 * duration_sec).round() as usize;
+            let mut input = Vec::with_capacity(in_frames * 2);
+            for i in 0..in_frames {
+                // Combine 1000 Hz audible tone + 60 kHz ultrasonic tone that MUST be rejected
+                let t = i as f64 / in_rate as f64;
+                let s = ((2.0 * PI * 1000.0 * t).sin() * 0.6
+                    + (2.0 * PI * 60_000.0 * t).sin() * 0.25) as f32;
+                input.push(s);
+                input.push(-s);
+            }
+
+            let mut output = Vec::new();
+            let mut chunk_out = Vec::new();
+            for chunk in input.chunks(4096 * 2) {
+                resampler.process(chunk, &mut chunk_out);
+                output.extend_from_slice(&chunk_out);
+            }
+
+            let out_frames = output.len() / 2;
+            let expected_frames = (out_rate as f64 * duration_sec).round() as usize;
+            assert!(
+                out_frames.abs_diff(expected_frames) <= 64,
+                "{in_rate}->{out_rate}: expected ~{expected_frames} frames, got {out_frames}"
+            );
+
+            let left: Vec<f32> = output.iter().step_by(2).copied().collect();
+            let steady = &left[128..128 + 2048];
+            let n = steady.len();
+            let nf = n as f64;
+            let two_pi = 2.0 * PI;
+
+            let mut peak_bin = 0usize;
+            let mut peak_mag2 = 0.0f64;
+            let mut sig_pow = 0.0f64;
+            let mut noise_pow = 0.0f64;
+            let k_expected = (1000.0 * nf / out_rate as f64).round() as usize;
+            let k_max = ((20_000.0 * nf / out_rate as f64).floor() as usize).min(n / 2 - 1);
+
+            for k in 1..=k_max {
+                let step = two_pi * k as f64 / nf;
+                let mut re = 0.0f64;
+                let mut im = 0.0f64;
+                for (i, &s) in steady.iter().enumerate() {
+                    let phase = two_pi * i as f64 / nf;
+                    let w = 0.35875 - 0.48829 * phase.cos() + 0.14128 * (2.0 * phase).cos()
+                        - 0.01168 * (3.0 * phase).cos();
+                    let x = s as f64 * w;
+                    let angle = step * i as f64;
+                    re += x * angle.cos();
+                    im -= x * angle.sin();
+                }
+                let mag2 = re * re + im * im;
+                if mag2 > peak_mag2 {
+                    peak_mag2 = mag2;
+                    peak_bin = k;
+                }
+                if k.abs_diff(k_expected) <= 4 {
+                    sig_pow += mag2;
+                } else {
+                    noise_pow += mag2;
+                }
+            }
+
+            assert!(
+                peak_bin.abs_diff(k_expected) <= 1,
+                "{in_rate}->{out_rate}: expected 1000 Hz peak (bin {k_expected}), got bin {peak_bin}"
+            );
+            let snr = 10.0 * (sig_pow / noise_pow.max(1e-18)).log10();
+            assert!(
+                snr > 75.0,
+                "{in_rate}->{out_rate}: expected DXD SNR > 75 dB (including 60 kHz alias rejection), got {snr:.1} dB"
             );
         }
     }

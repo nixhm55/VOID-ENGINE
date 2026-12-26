@@ -1,5 +1,8 @@
 use super::{
-    decoder::{detect_eac3_atmos, fixup_codec_params},
+    decoder::{
+        detect_atmos, fixup_codec_params, parse_truehd_sample_rate, resolved_bit_depth,
+        AtmosContainerKind,
+    },
     dsd::{probe_dsd, read_dsf_id3v2_tail},
     stream::{
         is_remote_source, normalize_local_source, AudioStream, StreamSpec,
@@ -26,8 +29,8 @@ use symphonia::core::{
 };
 
 pub(crate) const SUPPORTED_AUDIO_EXTENSIONS: &[&str] = &[
-    "dsf", "dff", "m4a", "ec3", "flac", "wav", "aiff", "aif", "mp3", "mp4", "aac", "ogg", "opus",
-    "alac",
+    "dsf", "dff", "m4a", "ec3", "eac3", "thd", "mlp", "mka", "mkv", "flac", "wav", "aiff", "aif",
+    "mp3", "mp4", "aac", "ogg", "opus", "alac",
 ];
 
 const MAX_SCAN_DEPTH: usize = 16;
@@ -110,8 +113,17 @@ pub(crate) fn probe_metadata(
         return Ok(meta);
     }
 
-    // 2. Check E-AC-3 JOC / Dolby Atmos
-    let is_atmos = detect_eac3_atmos(&mut stream, &lower)?;
+    // 2. Check Dolby Atmos (E-AC-3 JOC or Lossless TrueHD/MLP in raw, MP4, or Matroska)
+    let atmos_kind = detect_atmos(&mut stream, &lower)?;
+    let truehd_sr = if atmos_kind == Some(AtmosContainerKind::TrueHd) {
+        let mut thd_head = [0u8; 16];
+        stream
+            .read_range_at(0, &mut thd_head)
+            .ok()
+            .and_then(|n| parse_truehd_sample_rate(&thd_head[..n]))
+    } else {
+        None
+    };
 
     // 3. Probe container tags via Symphonia (ALAC, FLAC, MP4/Atmos, WAV, AIFF, MP3, AAC, OGG)
     stream.seek(SeekFrom::Start(0))?;
@@ -126,13 +138,17 @@ pub(crate) fn probe_metadata(
     }
 
     let mut meta = TrackMetadata {
-        codec_badge: if is_atmos {
-            "DOLBY ATMOS".to_string()
-        } else {
-            "AUDIO".to_string()
+        codec_badge: match atmos_kind {
+            Some(AtmosContainerKind::TrueHd) => "DOLBY ATMOS LOSSLESS".to_string(),
+            Some(AtmosContainerKind::Eac3) => "DOLBY ATMOS".to_string(),
+            None => "AUDIO".to_string(),
         },
-        sample_rate: if is_atmos { 48_000 } else { 44_100 },
-        bit_depth: if is_atmos { 24 } else { 16 },
+        sample_rate: match atmos_kind {
+            Some(AtmosContainerKind::TrueHd) => truehd_sr.unwrap_or(48_000),
+            Some(AtmosContainerKind::Eac3) => 48_000,
+            None => 44_100,
+        },
+        bit_depth: if atmos_kind.is_some() { 24 } else { 16 },
         channels: 2,
         ..Default::default()
     };
@@ -154,8 +170,8 @@ pub(crate) fn probe_metadata(
             if let Some(sr) = p.sample_rate.filter(|&sr| sr >= 8_000) {
                 meta.sample_rate = sr;
             }
-            if let Some(bits) = p.bits_per_sample {
-                meta.bit_depth = bits as u16;
+            if atmos_kind.is_none() {
+                meta.bit_depth = resolved_bit_depth(&p);
             }
             if let Some(ch) = alac_cfg
                 .map(|c| c.channels as u16)
@@ -171,7 +187,7 @@ pub(crate) fn probe_metadata(
                     }
                 }
             }
-            if !is_atmos {
+            if atmos_kind.is_none() {
                 meta.codec_badge = match p.codec {
                     CODEC_TYPE_ALAC => "ALAC",
                     CODEC_TYPE_FLAC => "FLAC",
@@ -793,6 +809,55 @@ mod tests {
         assert!(thumb.starts_with("data:image/jpeg;base64,"));
         assert!(!cover.starts_with("file://"));
         assert!(!thumb.starts_with("file://"));
+    }
+
+    #[test]
+    fn probes_32bit_float_wav_and_truehd_atmos_metadata() {
+        // 1. 32-bit IEEE float WAV at 384 kHz
+        let sr = 384_000u32;
+        let frames = 128usize;
+        let data_bytes = (frames * 2 * 4) as u32;
+        let riff_size = 4 + 24 + 8 + data_bytes;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&riff_size.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&3u16.to_le_bytes()); // WAVE_FORMAT_IEEE_FLOAT
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&sr.to_le_bytes());
+        wav.extend_from_slice(&(sr * 8).to_le_bytes());
+        wav.extend_from_slice(&8u16.to_le_bytes());
+        wav.extend_from_slice(&32u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        wav.resize(wav.len() + data_bytes as usize, 0);
+
+        let wav_path = std::env::temp_dir().join(format!(
+            "void-meta-f32wav-{}.wav",
+            std::process::id()
+        ));
+        fs::write(&wav_path, &wav).unwrap();
+        let wav_meta = probe_metadata(wav_path.to_str().unwrap(), HashMap::new()).unwrap();
+        assert_eq!(wav_meta.codec_badge, "WAV");
+        assert_eq!(wav_meta.sample_rate, 384_000);
+        assert_eq!(wav_meta.bit_depth, 32);
+        assert_eq!(wav_meta.channels, 2);
+        assert!(wav_meta.duration_sec.is_some());
+        let _ = fs::remove_file(&wav_path);
+
+        // 2. Raw 96 kHz Dolby TrueHD Atmos (.thd)
+        let thd_bytes = [0x00, 0x10, 0x00, 0x00, 0xF8, 0x72, 0x6F, 0xBA, 0x10, 0x00, 0x00, 0x00];
+        let thd_path = std::env::temp_dir().join(format!(
+            "void-meta-truehd-{}.thd",
+            std::process::id()
+        ));
+        fs::write(&thd_path, &thd_bytes).unwrap();
+        let thd_meta = probe_metadata(thd_path.to_str().unwrap(), HashMap::new()).unwrap();
+        assert_eq!(thd_meta.codec_badge, "DOLBY ATMOS LOSSLESS");
+        assert_eq!(thd_meta.sample_rate, 96_000);
+        assert_eq!(thd_meta.bit_depth, 24);
+        let _ = fs::remove_file(&thd_path);
     }
 
     fn encode_syncsafe(v: u32) -> [u8; 4] {

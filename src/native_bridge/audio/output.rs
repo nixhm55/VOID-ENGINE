@@ -116,7 +116,7 @@ impl AudioOutput {
         // On macOS, proactively switch CoreAudio hardware nominal sample rate to
         // `target_rate` (Audirvana-style) before opening the cpal stream, and prepare
         // optional Exclusive (Hog) Mode when `bit_perfect` is enabled on non-Bluetooth devices.
-        let exclusive_requested = bit_perfect && device_type != "bluetooth" && device_type != "airplay";
+        let exclusive_requested = bit_perfect && is_exclusive_mode_eligible(&device_type);
         #[cfg(target_os = "macos")]
         let hog_guard = {
             let mut guard = macos_coreaudio::CoreAudioHogGuard::for_device_name(&device_name);
@@ -191,8 +191,7 @@ impl AudioOutput {
     }
 
     pub(crate) fn set_exclusive_requested(&mut self, enabled: bool) {
-        self.exclusive_requested =
-            enabled && self.device_type != "bluetooth" && self.device_type != "airplay";
+        self.exclusive_requested = enabled && is_exclusive_mode_eligible(&self.device_type);
         #[cfg(target_os = "macos")]
         if let Ok(mut guard) = self.hog_guard.lock() {
             if self.exclusive_requested && self.playing.load(Ordering::Acquire) {
@@ -304,19 +303,64 @@ pub(crate) fn select_optimal_sample_rate(requested_rate: u32, supported_rates: &
         .unwrap_or(max_rate)
 }
 
+pub(crate) fn is_exclusive_mode_eligible(device_type: &str) -> bool {
+    device_type != "bluetooth" && device_type != "airplay"
+}
+
+pub(crate) fn classify_device_type(transport_fourcc: Option<[u8; 4]>, name: &str) -> &'static str {
+    if let Some(bytes) = transport_fourcc {
+        match &bytes {
+            b"blue" | b"blea" => return "bluetooth",
+            b"bltn" => return "built_in",
+            b"usb " | b"thun" | b"hdmi" | b"dprt" | b"fire" => return "usb_dac",
+            b"airp" => return "airplay",
+            b"virt" | b"grup" => return "virtual",
+            _ => {}
+        }
+    }
+    infer_device_type_from_name(name)
+}
+
 fn detect_device_type(device_name: &str) -> String {
     #[cfg(target_os = "macos")]
     {
-        if let Some(kind) = macos_coreaudio::device_type_for_name(device_name) {
-            return kind.to_string();
-        }
+        let transport = macos_coreaudio::transport_type_for_name(device_name);
+        return classify_device_type(transport, device_name).to_string();
     }
-    infer_device_type_from_name(device_name).to_string()
+    #[cfg(not(target_os = "macos"))]
+    {
+        classify_device_type(None, device_name).to_string()
+    }
 }
 
 fn infer_device_type_from_name(name: &str) -> &'static str {
     let lower = name.to_ascii_lowercase();
-    if lower.contains("airpods")
+    // Check wired USB-C / external DACs and built-in 3.5mm jack FIRST so wired
+    // headsets (e.g. "Apple USB-C to 3.5 mm Headphone Jack Adapter", "USB-C Headset",
+    // "External Headphones", or wired USB-C Bose/Beats) are NEVER misclassified as bluetooth.
+    if lower.contains("usb")
+        || lower.contains("dac")
+        || lower.contains("fiio")
+        || lower.contains("ifi")
+        || lower.contains("topping")
+        || lower.contains("schiit")
+        || lower.contains("focusrite")
+        || lower.contains("scarlett")
+        || lower.contains("moondrop")
+        || lower.contains("3.5 mm")
+        || lower.contains("3.5mm")
+        || lower.contains("headphone jack")
+    {
+        "usb_dac"
+    } else if lower.contains("external headphones")
+        || lower.contains("macbook")
+        || lower.contains("built-in")
+        || lower.contains("speakers")
+        || lower.contains("realtek")
+        || lower.contains("line out")
+    {
+        "built_in"
+    } else if lower.contains("airpods")
         || lower.contains("bluetooth")
         || lower.contains("buds")
         || lower.contains("wh-1000")
@@ -328,24 +372,6 @@ fn infer_device_type_from_name(name: &str) -> &'static str {
         "bluetooth"
     } else if lower.contains("airplay") || lower.contains("homepod") {
         "airplay"
-    } else if lower.contains("usb")
-        || lower.contains("dac")
-        || lower.contains("fiio")
-        || lower.contains("ifi")
-        || lower.contains("topping")
-        || lower.contains("schiit")
-        || lower.contains("focusrite")
-        || lower.contains("scarlett")
-        || lower.contains("moondrop")
-    {
-        "usb_dac"
-    } else if lower.contains("macbook")
-        || lower.contains("built-in")
-        || lower.contains("speakers")
-        || lower.contains("external headphones")
-        || lower.contains("realtek")
-    {
-        "built_in"
     } else if lower.contains("blackhole") || lower.contains("virtual") || lower.contains("aggregate") {
         "virtual"
     } else {
@@ -921,7 +947,7 @@ mod macos_coreaudio {
         }
     }
 
-    pub(super) fn device_type_for_name(name: &str) -> Option<&'static str> {
+    pub(super) fn transport_type_for_name(name: &str) -> Option<[u8; 4]> {
         let dev_id = find_device_id_by_name(name)?;
         let addr = AudioObjectPropertyAddress {
             m_selector: K_AUDIO_DEVICE_PROPERTY_TRANSPORT_TYPE,
@@ -943,15 +969,7 @@ mod macos_coreaudio {
         if status != 0 {
             return None;
         }
-        let bytes = transport.to_be_bytes();
-        match &bytes {
-            b"blue" | b"blea" => Some("bluetooth"),
-            b"bltn" => Some("built_in"),
-            b"usb " | b"thun" | b"hdmi" | b"dprt" | b"fire" => Some("usb_dac"),
-            b"airp" => Some("airplay"),
-            b"virt" | b"grup" => Some("virtual"),
-            _ => None,
-        }
+        Some(transport.to_be_bytes())
     }
 
     fn get_nominal_sample_rate(dev_id: AudioDeviceID) -> Option<f64> {
@@ -1130,5 +1148,45 @@ mod tests {
         assert_eq!(select_optimal_sample_rate(176_400, &macbook), 88_200);
         // Hi-Res 192 kHz on 96 kHz MacBook -> exact 2x integer divisor 96 kHz
         assert_eq!(select_optimal_sample_rate(192_000, &macbook), 96_000);
+    }
+
+    #[test]
+    fn classifies_wired_headsets_and_dacs_without_bluetooth_false_positives() {
+        // macOS built-in 3.5mm jack ("External Headphones", transport 'bltn')
+        let jack_with_transport = classify_device_type(Some(*b"bltn"), "External Headphones");
+        let jack_by_name = classify_device_type(None, "External Headphones");
+        assert_eq!(jack_with_transport, "built_in");
+        assert_eq!(jack_by_name, "built_in");
+        assert!(is_exclusive_mode_eligible(jack_with_transport));
+        assert_eq!(
+            select_optimal_sample_rate(96_000, &[44_100, 48_000, 88_200, 96_000]),
+            96_000
+        );
+
+        // Wired USB-C headsets & USB DACs (transport 'usb ')
+        for name in [
+            "USB-C Headset",
+            "Apple USB-C to 3.5 mm Headphone Jack Adapter",
+            "Beats USB-C Audio",
+            "FiiO K7 DAC",
+        ] {
+            let with_transport = classify_device_type(Some(*b"usb "), name);
+            let by_name = classify_device_type(None, name);
+            assert_eq!(with_transport, "usb_dac", "{name} (transport)");
+            assert_eq!(by_name, "usb_dac", "{name} (name)");
+            assert!(is_exclusive_mode_eligible(with_transport));
+        }
+        assert_eq!(
+            select_optimal_sample_rate(
+                192_000,
+                &[44_100, 48_000, 88_200, 96_000, 176_400, 192_000]
+            ),
+            192_000
+        );
+
+        // True Bluetooth headsets must stay classified as bluetooth and ineligible for Hog Mode
+        assert_eq!(classify_device_type(Some(*b"blue"), "AirPods Pro"), "bluetooth");
+        assert_eq!(classify_device_type(None, "WH-1000XM5"), "bluetooth");
+        assert!(!is_exclusive_mode_eligible("bluetooth"));
     }
 }

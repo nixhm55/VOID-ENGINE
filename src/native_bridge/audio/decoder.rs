@@ -14,7 +14,11 @@ use symphonia::core::{
     audio::SampleBuffer,
     codecs::{
         CodecParameters, Decoder, DecoderOptions, CODEC_TYPE_AAC, CODEC_TYPE_ALAC,
-        CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CODEC_TYPE_NULL, CODEC_TYPE_OPUS, CODEC_TYPE_VORBIS,
+        CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CODEC_TYPE_NULL, CODEC_TYPE_OPUS,
+        CODEC_TYPE_PCM_F32BE, CODEC_TYPE_PCM_F32LE, CODEC_TYPE_PCM_F64BE, CODEC_TYPE_PCM_F64LE,
+        CODEC_TYPE_PCM_S24BE, CODEC_TYPE_PCM_S24LE, CODEC_TYPE_PCM_S32BE, CODEC_TYPE_PCM_S32LE,
+        CODEC_TYPE_PCM_U24BE, CODEC_TYPE_PCM_U24LE, CODEC_TYPE_PCM_U32BE, CODEC_TYPE_PCM_U32LE,
+        CODEC_TYPE_VORBIS,
     },
     errors::Error as SymphoniaError,
     formats::{FormatOptions, FormatReader, SeekMode, SeekTo},
@@ -94,8 +98,8 @@ impl ActiveDecoder {
             return Ok((Self::Dsd(dec), info));
         }
 
-        // 2. Check Dolby Atmos / E-AC-3 JOC (raw .ec3 syncword or MP4 ec-3/dec3 atom)
-        if detect_eac3_atmos(&mut stream, &lower)? {
+        // 2. Check Dolby Atmos (E-AC-3 JOC or Lossless TrueHD/MLP in raw, MP4, or Matroska)
+        if let Some(atmos_kind) = detect_atmos(&mut stream, &lower)? {
             let supervisor = CavernSupervisor::global();
             supervisor.set_mode(atmos_mode, 1.0, 1.0)?;
             let meta = if !spec.is_remote() {
@@ -112,12 +116,15 @@ impl ActiveDecoder {
             } else {
                 None
             };
+            let codec_badge = match (atmos_kind, meta.has_objects) {
+                (AtmosContainerKind::TrueHd, true) => "DOLBY ATMOS LOSSLESS",
+                (AtmosContainerKind::TrueHd, false) => "DOLBY TRUEHD",
+                (AtmosContainerKind::Eac3, true) => "DOLBY ATMOS",
+                (AtmosContainerKind::Eac3, false) => "E-AC-3",
+            }
+            .to_string();
             let info = DecodedTrackInfo {
-                codec_badge: if meta.has_objects {
-                    "DOLBY ATMOS".to_string()
-                } else {
-                    "E-AC-3".to_string()
-                },
+                codec_badge,
                 sample_rate: meta.sample_rate,
                 output_sample_rate: meta.sample_rate,
                 bit_depth: 24,
@@ -178,49 +185,151 @@ impl ActiveDecoder {
     }
 }
 
-/// Checks if a stream is raw E-AC-3 (`0x0B 0x77` syncword) or an MP4/M4A
-/// container declaring an `ec-3` / `dec3` / `dac3` audio sample entry.
-pub(crate) fn detect_eac3_atmos(stream: &mut AudioStream, lower_source: &str) -> io::Result<bool> {
-    if lower_source.ends_with(".ec3") || lower_source.ends_with(".eac3") || lower_source.ends_with(".ac3") {
-        return Ok(true);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AtmosContainerKind {
+    /// Streaming Dolby Atmos / E-AC-3 JOC (.ec3, .eac3, .ac3, MP4 ec-3/dec3, Matroska A_EAC3)
+    Eac3,
+    /// Lossless Dolby Atmos / TrueHD / MLP (.thd, .mlp, Matroska A_TRUEHD, MP4 mlpa)
+    TrueHd,
+}
+
+/// Detects Dolby Atmos / E-AC-3 JOC / Lossless TrueHD streams without false-positiving
+/// on plain FLAC/Opus/PCM Matroska (`.mka`/`.mkv`) or plain ALAC/AAC MP4 containers.
+pub(crate) fn detect_atmos(
+    stream: &mut AudioStream,
+    lower_source: &str,
+) -> io::Result<Option<AtmosContainerKind>> {
+    if lower_source.ends_with(".thd") || lower_source.ends_with(".mlp") {
+        return Ok(Some(AtmosContainerKind::TrueHd));
+    }
+    if lower_source.ends_with(".ec3")
+        || lower_source.ends_with(".eac3")
+        || lower_source.ends_with(".ac3")
+    {
+        return Ok(Some(AtmosContainerKind::Eac3));
     }
 
     let mut head = [0u8; 64 * 1024];
     let n = stream.read_range_at(0, &mut head)?;
     if n < 12 {
-        return Ok(false);
+        return Ok(None);
     }
 
-    // Raw AC-3 / E-AC-3 syncword: 0x0B 0x77
-    if head[0] == 0x0B && head[1] == 0x77 {
-        return Ok(true);
+    if let Some(kind) = detect_atmos_in_bytes(&head[..n], None, lower_source) {
+        return Ok(Some(kind));
     }
 
-    // ISO-BMFF MP4/M4A: check if 'ftyp' box is present and scan initial moov/stsd
-    // for 'ec-3' or 'dec3' sample entries (never touches mdat).
-    if &head[4..8] == b"ftyp" {
-        let slice = &head[..n];
-        if contains_fourcc(slice, b"ec-3") || contains_fourcc(slice, b"dec3") {
-            return Ok(true);
-        }
-        // If moov is at the tail of the file (non-faststart MP4), probe last 64 KiB.
+    // For non-faststart MP4 or Matroska with trailing track headers, probe the last 64 KiB.
+    let is_mp4 = &head[4..8] == b"ftyp";
+    let is_ebml = head[0..4] == [0x1A, 0x45, 0xDF, 0xA3];
+    if is_mp4 || is_ebml {
         if let Some(total) = stream.len() {
             if total > 64 * 1024 {
+                let mut tail = [0u8; 64 * 1024];
                 let tail_start = total - 64 * 1024;
-                let tn = stream.read_range_at(tail_start, &mut head)?;
-                let tail = &head[..tn];
-                if contains_fourcc(tail, b"ec-3") || contains_fourcc(tail, b"dec3") {
-                    return Ok(true);
-                }
+                let tn = stream.read_range_at(tail_start, &mut tail)?;
+                return Ok(detect_atmos_in_bytes(&head[..n], Some(&tail[..tn]), lower_source));
             }
         }
     }
 
-    Ok(false)
+    Ok(None)
 }
 
-fn contains_fourcc(haystack: &[u8], needle: &[u8; 4]) -> bool {
-    haystack.windows(4).any(|w| w == needle)
+/// Pure header/tail byte classifier for Atmos containers (used by both live probing and unit tests).
+pub(crate) fn detect_atmos_in_bytes(
+    head: &[u8],
+    tail: Option<&[u8]>,
+    lower_source: &str,
+) -> Option<AtmosContainerKind> {
+    if lower_source.ends_with(".thd") || lower_source.ends_with(".mlp") {
+        return Some(AtmosContainerKind::TrueHd);
+    }
+    if lower_source.ends_with(".ec3")
+        || lower_source.ends_with(".eac3")
+        || lower_source.ends_with(".ac3")
+    {
+        return Some(AtmosContainerKind::Eac3);
+    }
+    if head.len() < 8 {
+        return None;
+    }
+
+    // Raw TrueHD (0xF8 0x72 0x6F 0xBA) or MLP (0xF8 0x72 0x6F 0xBB) major syncword at offset 4
+    if is_truehd_or_mlp_sync(head) {
+        return Some(AtmosContainerKind::TrueHd);
+    }
+
+    // Raw AC-3 / E-AC-3 syncword: 0x0B 0x77
+    if head[0] == 0x0B && head[1] == 0x77 {
+        return Some(AtmosContainerKind::Eac3);
+    }
+
+    // Matroska / WebM EBML header (0x1A 0x45 0xDF 0xA3): ONLY route to Cavern when
+    // CodecID explicitly declares A_TRUEHD or A_EAC3 (never plain A_FLAC / A_OPUS / A_PCM).
+    if head[0..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+        if contains_subslice(head, b"A_TRUEHD")
+            || tail.is_some_and(|t| contains_subslice(t, b"A_TRUEHD"))
+        {
+            return Some(AtmosContainerKind::TrueHd);
+        }
+        if contains_subslice(head, b"A_EAC3")
+            || tail.is_some_and(|t| contains_subslice(t, b"A_EAC3"))
+        {
+            return Some(AtmosContainerKind::Eac3);
+        }
+        return None;
+    }
+
+    // ISO-BMFF MP4/M4A: check 'ftyp' box and scan moov/stsd for 'mlpa', 'ec-3', or 'dec3'.
+    if head.len() >= 12 && &head[4..8] == b"ftyp" {
+        if contains_subslice(head, b"mlpa")
+            || tail.is_some_and(|t| contains_subslice(t, b"mlpa"))
+        {
+            return Some(AtmosContainerKind::TrueHd);
+        }
+        if contains_subslice(head, b"ec-3")
+            || contains_subslice(head, b"dec3")
+            || tail.is_some_and(|t| contains_subslice(t, b"ec-3") || contains_subslice(t, b"dec3"))
+        {
+            return Some(AtmosContainerKind::Eac3);
+        }
+    }
+
+    None
+}
+
+/// Extracts the native TrueHD/MLP sample rate (48/96/192 kHz or 44.1/88.2/176.4 kHz)
+/// from a raw major syncframe header (`0xF8 0x72 0x6F 0xBA/BB` at offset 4).
+pub(crate) fn parse_truehd_sample_rate(head: &[u8]) -> Option<u32> {
+    if head.len() < 10 || !is_truehd_or_mlp_sync(head) {
+        return None;
+    }
+    let rate_bits = (head[8] >> 4) & 0x0F;
+    match rate_bits {
+        0 => Some(48_000),
+        1 => Some(96_000),
+        2 => Some(192_000),
+        8 => Some(44_100),
+        9 => Some(88_200),
+        10 => Some(176_400),
+        _ => None,
+    }
+}
+
+fn is_truehd_or_mlp_sync(data: &[u8]) -> bool {
+    data.len() >= 8
+        && data[4] == 0xF8
+        && data[5] == 0x72
+        && data[6] == 0x6F
+        && (data[7] == 0xBA || data[7] == 0xBB)
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 pub(crate) struct AtmosSidecarDecoder {
@@ -310,7 +419,7 @@ impl SymphoniaDecoder {
             .map(|c| c.channels as usize)
             .or_else(|| params.channels.map(|c| c.count()))
             .unwrap_or(2);
-        let bit_depth = params.bits_per_sample.unwrap_or(16) as u16;
+        let bit_depth = resolved_bit_depth(&params);
 
         let ext_lower = extension_from_source(source_hint)
             .map(str::to_ascii_lowercase)
@@ -573,21 +682,140 @@ pub(crate) fn fixup_codec_params(params: &mut CodecParameters) -> Option<AlacSpe
     Some(alac)
 }
 
-fn push_interleaved_to_stereo(samples: &[f32], ch: usize, frames: usize, out: &mut Vec<f32>) {
-    if ch == 2 {
-        out.extend_from_slice(samples);
-    } else if ch == 1 {
-        out.reserve(frames * 2);
-        for &s in samples {
-            out.push(s);
-            out.push(s);
+/// Resolves true PCM bit depth across 20-bit, 24-bit, 32-bit integer, and 32-bit/64-bit IEEE float
+/// WAV, AIFF, FLAC, and ALAC streams (Symphonia may populate `bits_per_coded_sample` instead of
+/// `bits_per_sample` for IEEE float and some uncompressed PCM containers).
+pub(crate) fn resolved_bit_depth(params: &CodecParameters) -> u16 {
+    if let Some(bits) = params.bits_per_sample.filter(|&b| b > 0) {
+        return bits as u16;
+    }
+    if let Some(bits) = params.bits_per_coded_sample.filter(|&b| b > 0) {
+        return bits as u16;
+    }
+    match params.codec {
+        CODEC_TYPE_PCM_F64LE | CODEC_TYPE_PCM_F64BE => 64,
+        CODEC_TYPE_PCM_F32LE
+        | CODEC_TYPE_PCM_F32BE
+        | CODEC_TYPE_PCM_S32LE
+        | CODEC_TYPE_PCM_S32BE
+        | CODEC_TYPE_PCM_U32LE
+        | CODEC_TYPE_PCM_U32BE => 32,
+        CODEC_TYPE_PCM_S24LE
+        | CODEC_TYPE_PCM_S24BE
+        | CODEC_TYPE_PCM_U24LE
+        | CODEC_TYPE_PCM_U24BE => 24,
+        _ => 16,
+    }
+}
+
+#[inline(always)]
+fn sanitize_finite(s: f32) -> f32 {
+    if s.is_finite() { s } else { 0.0 }
+}
+
+#[inline(always)]
+fn sanitize_pcm_sample(s: f32) -> f32 {
+    sanitize_finite(s).clamp(-1.0, 1.0)
+}
+
+/// Converts Mono (1ch), Stereo (2ch), or Multichannel (3ch, 4ch, 5.1, 7.1) interleaved PCM
+/// into sanitized stereo `[L, R, ...]` using standard ITU-R BS.775 downmix coefficients with
+/// safe normalization scaling so Center vocals are preserved and loud mixes never clip.
+pub(crate) fn push_interleaved_to_stereo(
+    samples: &[f32],
+    ch: usize,
+    frames: usize,
+    out: &mut Vec<f32>,
+) {
+    const INV_SQRT_2: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    match ch {
+        0 => {}
+        1 => {
+            out.reserve(frames * 2);
+            for &s in samples.iter().take(frames) {
+                let v = sanitize_pcm_sample(s);
+                out.push(v);
+                out.push(v);
+            }
         }
-    } else {
-        out.reserve(frames * 2);
-        for frame in samples.chunks_exact(ch) {
-            let c = if ch >= 3 { frame[2] * 0.7071 } else { 0.0 };
-            out.push((frame[0] + c).clamp(-1.0, 1.0));
-            out.push((frame[1] + c).clamp(-1.0, 1.0));
+        2 => {
+            out.reserve(frames * 2);
+            for &s in samples.iter().take(frames * 2) {
+                out.push(sanitize_pcm_sample(s));
+            }
+        }
+        3 => {
+            // 3.0: FL, FR, FC
+            let norm = 1.0 / (1.0 + INV_SQRT_2);
+            out.reserve(frames * 2);
+            for frame in samples.chunks_exact(3).take(frames) {
+                let fl = sanitize_finite(frame[0]);
+                let fr = sanitize_finite(frame[1]);
+                let fc = sanitize_finite(frame[2]) * INV_SQRT_2;
+                out.push(((fl + fc) * norm).clamp(-1.0, 1.0));
+                out.push(((fr + fc) * norm).clamp(-1.0, 1.0));
+            }
+        }
+        4 => {
+            // Quad: FL, FR, BL, BR
+            let norm = 1.0 / (1.0 + INV_SQRT_2);
+            out.reserve(frames * 2);
+            for frame in samples.chunks_exact(4).take(frames) {
+                let fl = sanitize_finite(frame[0]);
+                let fr = sanitize_finite(frame[1]);
+                let bl = sanitize_finite(frame[2]) * INV_SQRT_2;
+                let br = sanitize_finite(frame[3]) * INV_SQRT_2;
+                out.push(((fl + bl) * norm).clamp(-1.0, 1.0));
+                out.push(((fr + br) * norm).clamp(-1.0, 1.0));
+            }
+        }
+        5 => {
+            // 5.0: FL, FR, FC, BL, BR
+            let norm = 1.0 / (1.0 + 2.0 * INV_SQRT_2);
+            out.reserve(frames * 2);
+            for frame in samples.chunks_exact(5).take(frames) {
+                let fl = sanitize_finite(frame[0]);
+                let fr = sanitize_finite(frame[1]);
+                let fc = sanitize_finite(frame[2]) * INV_SQRT_2;
+                let bl = sanitize_finite(frame[3]) * INV_SQRT_2;
+                let br = sanitize_finite(frame[4]) * INV_SQRT_2;
+                out.push(((fl + fc + bl) * norm).clamp(-1.0, 1.0));
+                out.push(((fr + fc + br) * norm).clamp(-1.0, 1.0));
+            }
+        }
+        6 => {
+            // 5.1: FL, FR, FC, LFE, BL, BR (ITU-R BS.775)
+            let norm = 1.0 / (1.0 + 2.0 * INV_SQRT_2);
+            out.reserve(frames * 2);
+            for frame in samples.chunks_exact(6).take(frames) {
+                let fl = sanitize_finite(frame[0]);
+                let fr = sanitize_finite(frame[1]);
+                let fc = sanitize_finite(frame[2]) * INV_SQRT_2;
+                let bl = sanitize_finite(frame[4]) * INV_SQRT_2;
+                let br = sanitize_finite(frame[5]) * INV_SQRT_2;
+                out.push(((fl + fc + bl) * norm).clamp(-1.0, 1.0));
+                out.push(((fr + fc + br) * norm).clamp(-1.0, 1.0));
+            }
+        }
+        _ => {
+            // 7.1 (8ch+): FL, FR, FC, LFE, BL, BR, SL, SR (ITU-R BS.775)
+            let norm = 1.0 / (1.0 + 3.0 * INV_SQRT_2);
+            out.reserve(frames * 2);
+            for frame in samples.chunks_exact(ch).take(frames) {
+                let fl = sanitize_finite(frame[0]);
+                let fr = sanitize_finite(frame[1]);
+                let fc = sanitize_finite(frame[2]) * INV_SQRT_2;
+                let bl = sanitize_finite(frame[4]) * INV_SQRT_2;
+                let br = sanitize_finite(frame[5]) * INV_SQRT_2;
+                let sl = sanitize_finite(frame[6]) * INV_SQRT_2;
+                let sr = if ch >= 8 {
+                    sanitize_finite(frame[7]) * INV_SQRT_2
+                } else {
+                    sl
+                };
+                out.push(((fl + fc + bl + sl) * norm).clamp(-1.0, 1.0));
+                out.push(((fr + fc + br + sr) * norm).clamp(-1.0, 1.0));
+            }
         }
     }
 }
@@ -656,5 +884,158 @@ mod tests {
             select_optimal_sample_rate(fixed.sample_rate, &[44_100, 48_000, 88_200, 96_000]),
             96_000
         );
+    }
+
+    #[test]
+    fn downmixes_mono_51_and_71_preserving_center_without_clipping() {
+        // 1. Mono (1ch) -> identical L/R + NaN/over-1.0 sanitization
+        let mut mono_out = Vec::new();
+        push_interleaved_to_stereo(&[0.5, -0.25, f32::NAN, 1.25], 1, 4, &mut mono_out);
+        assert_eq!(mono_out, vec![0.5, 0.5, -0.25, -0.25, 0.0, 0.0, 1.0, 1.0]);
+
+        // 2. 5.1 (6ch: FL, FR, FC, LFE, BL, BR) with active Center vocal tone only
+        let mut center_only_51 = Vec::new();
+        push_interleaved_to_stereo(&[0.0, 0.0, 0.8, 0.0, 0.0, 0.0], 6, 1, &mut center_only_51);
+        assert!((center_only_51[0] - center_only_51[1]).abs() < 1e-6);
+        assert!(center_only_51[0] > 0.2, "Center vocal dropped: {:?}", center_only_51);
+
+        // 5.1 full-scale stress test must not clip above 1.0
+        let mut hot_51 = Vec::new();
+        push_interleaved_to_stereo(&[1.0, 1.0, 1.0, 1.0, 1.0, 1.0], 6, 1, &mut hot_51);
+        assert!(hot_51[0] <= 1.0 && hot_51[0] > 0.99);
+        assert!(hot_51[1] <= 1.0 && hot_51[1] > 0.99);
+
+        // 3. 7.1 (8ch: FL, FR, FC, LFE, BL, BR, SL, SR) preserves Center + Surrounds without clipping
+        let mut out_71 = Vec::new();
+        push_interleaved_to_stereo(
+            &[0.0, 0.0, 0.8, 0.0, 0.4, 0.0, 0.4, 0.0],
+            8,
+            1,
+            &mut out_71,
+        );
+        assert!(out_71[0] > out_71[1], "Left surrounds should weight L > R: {out_71:?}");
+        assert!(out_71[1] > 0.15, "Center vocal should remain audible on R: {out_71:?}");
+
+        let mut hot_71 = Vec::new();
+        push_interleaved_to_stereo(&[1.0; 8], 8, 1, &mut hot_71);
+        assert!(hot_71[0] <= 1.0 && hot_71[0] > 0.99);
+        assert!(hot_71[1] <= 1.0 && hot_71[1] > 0.99);
+    }
+
+    #[test]
+    fn detects_truehd_and_matroska_atmos_without_false_positives() {
+        // Positive: raw .thd / .mlp extensions and raw TrueHD major syncword (96 kHz)
+        let raw_thd_96k = [0x00, 0x10, 0x00, 0x00, 0xF8, 0x72, 0x6F, 0xBA, 0x10, 0x00, 0x00, 0x00];
+        assert_eq!(
+            detect_atmos_in_bytes(&raw_thd_96k, None, "movie.bin"),
+            Some(AtmosContainerKind::TrueHd)
+        );
+        assert_eq!(parse_truehd_sample_rate(&raw_thd_96k), Some(96_000));
+        assert_eq!(
+            detect_atmos_in_bytes(&[], None, "album/01.thd"),
+            Some(AtmosContainerKind::TrueHd)
+        );
+        assert_eq!(
+            detect_atmos_in_bytes(&[], None, "album/01.mlp"),
+            Some(AtmosContainerKind::TrueHd)
+        );
+
+        // Positive: Matroska EBML header with A_TRUEHD or A_EAC3
+        let mut mkv_truehd = vec![0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81];
+        mkv_truehd.extend_from_slice(b"...matroska...A_TRUEHD...");
+        assert_eq!(
+            detect_atmos_in_bytes(&mkv_truehd, None, "concert.mkv"),
+            Some(AtmosContainerKind::TrueHd)
+        );
+
+        let mut mka_eac3 = vec![0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81];
+        mka_eac3.extend_from_slice(b"...matroska...A_EAC3...");
+        assert_eq!(
+            detect_atmos_in_bytes(&mka_eac3, None, "track.mka"),
+            Some(AtmosContainerKind::Eac3)
+        );
+
+        // Negative: plain FLAC or Opus inside Matroska MUST NOT route to Cavern
+        let mut mkv_flac = vec![0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81];
+        mkv_flac.extend_from_slice(b"...matroska...A_FLAC...");
+        assert_eq!(detect_atmos_in_bytes(&mkv_flac, None, "album.mka"), None);
+
+        let mut mkv_opus = vec![0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81];
+        mkv_opus.extend_from_slice(b"...matroska...A_OPUS...");
+        assert_eq!(detect_atmos_in_bytes(&mkv_opus, None, "podcast.mkv"), None);
+    }
+
+    #[test]
+    fn decodes_32bit_float_wav_96khz_and_384khz_without_nan_or_clipping() {
+        for sr in [96_000u32, 384_000u32] {
+            let frames = 256usize;
+            let mut samples = Vec::with_capacity(frames * 2);
+            for i in 0..frames {
+                let s = (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / sr as f32).sin() * 0.5;
+                samples.push(s);
+                samples.push(-s);
+            }
+            // Inject an over-full-scale float (+1.15) and a NaN to confirm safe sanitization
+            samples[4] = 1.15;
+            samples[5] = f32::NAN;
+
+            let wav = build_ieee_float32_wav(sr, 2, &samples);
+            let tmp = std::env::temp_dir().join(format!(
+                "void-f32wav-{sr}-{}.wav",
+                std::process::id()
+            ));
+            std::fs::write(&tmp, &wav).unwrap();
+
+            let spec = StreamSpec {
+                source: tmp.to_string_lossy().into_owned(),
+                headers: std::collections::HashMap::new(),
+                cache_limit_bytes: DEFAULT_STREAM_CACHE_BYTES,
+            };
+            let stream = AudioStream::open(&spec, None).unwrap();
+            let (mut dec, info) = SymphoniaDecoder::open(stream, &spec.source).unwrap();
+            assert_eq!(info.codec_badge, "WAV");
+            assert_eq!(info.sample_rate, sr);
+            assert_eq!(info.bit_depth, 32);
+            assert_eq!(info.channels, 2);
+            let dur = info.duration_sec.expect("WAV duration");
+            assert!((dur - frames as f64 / sr as f64).abs() < 1e-4);
+
+            let mut decoded = vec![0.0f32; frames * 2];
+            let n = dec.decode_frames(&mut decoded).unwrap();
+            assert_eq!(n, frames);
+            for &v in &decoded[..n * 2] {
+                assert!(v.is_finite(), "non-finite sample in 32-bit float WAV output");
+                assert!(v >= -1.0 && v <= 1.0, "unclamped sample {v} in 32-bit float WAV output");
+            }
+            assert_eq!(decoded[4], 1.0);
+            assert_eq!(decoded[5], 0.0);
+
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    fn build_ieee_float32_wav(sample_rate: u32, channels: u16, interleaved: &[f32]) -> Vec<u8> {
+        let data_bytes = (interleaved.len() * 4) as u32;
+        let block_align = channels * 4;
+        let byte_rate = sample_rate * block_align as u32;
+        let riff_size = 4 + (8 + 16) + (8 + data_bytes);
+        let mut buf = Vec::with_capacity((riff_size + 8) as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&riff_size.to_le_bytes());
+        buf.extend_from_slice(b"WAVE");
+        buf.extend_from_slice(b"fmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&3u16.to_le_bytes()); // WAVE_FORMAT_IEEE_FLOAT
+        buf.extend_from_slice(&channels.to_le_bytes());
+        buf.extend_from_slice(&sample_rate.to_le_bytes());
+        buf.extend_from_slice(&byte_rate.to_le_bytes());
+        buf.extend_from_slice(&block_align.to_le_bytes());
+        buf.extend_from_slice(&32u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_bytes.to_le_bytes());
+        for &s in interleaved {
+            buf.extend_from_slice(&s.to_le_bytes());
+        }
+        buf
     }
 }
