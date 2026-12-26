@@ -415,29 +415,34 @@ impl AtmosSidecarDecoder {
             return Ok(0);
         }
         if self.is_714 {
-            let has_more = CavernSupervisor::global().read_pcm_frames_channels(
-                max_frames,
-                12,
-                false,
-                &mut self.scratch,
-            )?;
-            if !has_more || self.scratch.is_empty() {
-                return Ok(0);
+            loop {
+                let has_more = CavernSupervisor::global().read_pcm_frames_channels(
+                    max_frames,
+                    12,
+                    false,
+                    &mut self.scratch,
+                )?;
+                if !has_more || self.scratch.is_empty() {
+                    return Ok(0);
+                }
+                let frames = (self.scratch.len() / 12).min(out_stereo.len() / 2);
+                if frames == 0 {
+                    return Ok(0);
+                }
+                let written_frames = if let Some(brir) = self.brir.as_mut() {
+                    brir.render_714_to_stereo(
+                        &self.scratch[..frames * 12],
+                        &mut out_stereo[..frames * 2],
+                    )
+                } else {
+                    out_stereo[..frames * 2].fill(0.0);
+                    frames
+                };
+                if written_frames > 0 {
+                    self.samples_decoded += written_frames as i64;
+                    return Ok(written_frames);
+                }
             }
-            let frames = (self.scratch.len() / 12).min(out_stereo.len() / 2);
-            if frames == 0 {
-                return Ok(0);
-            }
-            if let Some(brir) = self.brir.as_mut() {
-                brir.render_714_to_stereo(
-                    &self.scratch[..frames * 12],
-                    &mut out_stereo[..frames * 2],
-                );
-            } else {
-                out_stereo[..frames * 2].fill(0.0);
-            }
-            self.samples_decoded += frames as i64;
-            return Ok(frames);
         }
 
         let has_more = CavernSupervisor::global().read_pcm_frames(max_frames, &mut self.scratch)?;

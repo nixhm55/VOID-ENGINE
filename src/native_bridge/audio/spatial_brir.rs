@@ -275,6 +275,8 @@ pub(crate) struct SpatialBrirRenderer {
     acc_r: [Complex32; SPECTRUM_LEN],
     ifft_l: [Complex32; FFT_SIZE],
     ifft_r: [Complex32; FFT_SIZE],
+    /// Buffered rendered stereo samples for slice-based `render_714_to_stereo` callers.
+    pending_stereo: Vec<f32>,
 }
 
 impl SpatialBrirRenderer {
@@ -304,6 +306,7 @@ impl SpatialBrirRenderer {
             acc_r: [Complex32::default(); SPECTRUM_LEN],
             ifft_l: [Complex32::default(); FFT_SIZE],
             ifft_r: [Complex32::default(); FFT_SIZE],
+            pending_stereo: Vec::with_capacity(BLOCK_SIZE * 16),
         }
     }
 
@@ -338,6 +341,23 @@ impl SpatialBrirRenderer {
         self.lfe_lpf.reset();
         self.lfe_delay = [0.0; BLOCK_SIZE];
         self.lfe_delay_pos = 0;
+        self.pending_stereo.clear();
+    }
+
+    /// Renders interleaved 12-channel 7.1.4 `f32` frames into a pre-allocated
+    /// interleaved stereo slice `out_stereo`. Returns the number of stereo frames written.
+    pub(crate) fn render_714_to_stereo(&mut self, in_12ch: &[f32], out_stereo: &mut [f32]) -> usize {
+        let mut rendered = Vec::new();
+        std::mem::swap(&mut self.pending_stereo, &mut rendered);
+        let _ = self.process_714(in_12ch, &mut rendered);
+        let max_floats = out_stereo.len() & !1;
+        let copy_floats = rendered.len().min(max_floats);
+        if copy_floats > 0 {
+            out_stereo[..copy_floats].copy_from_slice(&rendered[..copy_floats]);
+            rendered.drain(..copy_floats);
+        }
+        std::mem::swap(&mut self.pending_stereo, &mut rendered);
+        copy_floats / 2
     }
 
     /// Processes interleaved 12-channel 7.1.4 `f32` frames and appends rendered
