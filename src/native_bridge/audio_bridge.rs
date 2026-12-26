@@ -2,6 +2,9 @@ use super::{
     audio::{
         dsp::EqBandSpec,
         metadata,
+        native_atmos::{
+            detect_native_atmos_support, sanitize_atmos_engine_preference, AtmosEnginePreference,
+        },
         sidecar::{AtmosRenderMode, CavernSupervisor},
         AudioEngine, EngineCommand,
     },
@@ -23,6 +26,10 @@ pub(crate) fn set_dolby_atmos_enabled(enabled: bool) {
 
 pub(crate) fn is_atmos_supported() -> bool {
     CavernSupervisor::is_supported()
+}
+
+pub(crate) fn is_native_atmos_supported() -> bool {
+    detect_native_atmos_support()
 }
 
 pub(crate) fn shutdown() {
@@ -230,6 +237,23 @@ pub(crate) fn handle(
                 .send(EngineCommand::SetAtmosMode(mode))
                 .map_err(|e| (e, "InvalidStateError"))?;
             Ok(json!({ "ok": true, "mode": mode.as_str() }))
+        }
+        "audio.setAtmosEngine" => {
+            let engine_str = args
+                .get("engine")
+                .and_then(Value::as_str)
+                .unwrap_or("vanta");
+            let requested = AtmosEnginePreference::from_str(engine_str);
+            let native_supported = is_native_atmos_supported();
+            let effective = sanitize_atmos_engine_preference(requested, native_supported);
+            engine
+                .send(EngineCommand::SetAtmosEngine(effective))
+                .map_err(|e| (e, "InvalidStateError"))?;
+            Ok(json!({
+                "ok": true,
+                "atmosEngine": effective.as_str(),
+                "nativeAtmosSupported": native_supported,
+            }))
         }
         "audio.setBitPerfect" => {
             let enabled = args

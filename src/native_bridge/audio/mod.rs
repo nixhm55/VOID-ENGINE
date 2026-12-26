@@ -2,16 +2,25 @@ pub(crate) mod decoder;
 pub(crate) mod dsd;
 pub(crate) mod dsp;
 pub(crate) mod metadata;
+pub(crate) mod native_atmos;
 pub(crate) mod output;
 pub(crate) mod sidecar;
 pub(crate) mod stream;
 
 use self::{
-    decoder::{ActiveDecoder, DecodedTrackInfo},
+    decoder::{detect_atmos, ActiveDecoder, AtmosContainerKind, DecodedTrackInfo},
     dsp::{DspChain, EqBandSpec, StereoResampler},
+    native_atmos::{
+        detect_native_atmos_support, is_avfoundation_compatible_atmos,
+        resolve_effective_atmos_engine, sanitize_atmos_engine_preference, AtmosEnginePreference,
+        NativeAtmosPlayer,
+    },
     output::{AudioOutput, OutputDeviceInfo},
     sidecar::{AtmosRenderMode, CavernSupervisor},
-    stream::{BufferMetrics, StreamSpec, DEFAULT_STREAM_CACHE_BYTES},
+    stream::{
+        is_remote_source, normalize_local_source, AudioStream, BufferMetrics, StreamSpec,
+        DEFAULT_STREAM_CACHE_BYTES,
+    },
 };
 use crate::native_bridge::UserEvent;
 use serde::Serialize;
@@ -49,6 +58,8 @@ pub(crate) struct EngineSnapshot {
     pub(crate) bit_perfect: bool,
     pub(crate) exclusive_mode: bool,
     pub(crate) atmos_mode: &'static str,
+    pub(crate) atmos_engine: &'static str,
+    pub(crate) active_atmos_engine: Option<&'static str>,
     pub(crate) output_device: Option<String>,
     pub(crate) output_device_type: Option<String>,
     pub(crate) output_max_sample_rate: Option<u32>,
@@ -60,6 +71,7 @@ pub(crate) struct EngineSnapshot {
     pub(crate) is_dop: bool,
     pub(crate) is_atmos: bool,
     pub(crate) atmos_supported: bool,
+    pub(crate) native_atmos_supported: bool,
     pub(crate) atmos_object_count: u16,
 }
 
@@ -80,6 +92,8 @@ impl Default for EngineSnapshot {
             bit_perfect: false,
             exclusive_mode: false,
             atmos_mode: "binaural",
+            atmos_engine: "vanta",
+            active_atmos_engine: None,
             output_device: None,
             output_device_type: None,
             output_max_sample_rate: None,
@@ -91,6 +105,7 @@ impl Default for EngineSnapshot {
             is_dop: false,
             is_atmos: false,
             atmos_supported: CavernSupervisor::is_supported(),
+            native_atmos_supported: detect_native_atmos_support(),
             atmos_object_count: 0,
         }
     }
@@ -117,6 +132,7 @@ pub(crate) enum EngineCommand {
     },
     SetLimiter(bool),
     SetAtmosMode(AtmosRenderMode),
+    SetAtmosEngine(AtmosEnginePreference),
     SetBitPerfect(bool),
     SelectOutputDevice(Option<String>),
     Shutdown,
@@ -169,6 +185,7 @@ impl AudioEngine {
             .map(|s| s.clone())
             .unwrap_or_default();
         snap.atmos_supported = CavernSupervisor::is_supported();
+        snap.native_atmos_supported = detect_native_atmos_support();
         snap
     }
 
@@ -188,17 +205,23 @@ impl AudioEngine {
 
 struct WorkerState {
     decoder: Option<ActiveDecoder>,
+    native_atmos: Option<NativeAtmosPlayer>,
     track_info: Option<DecodedTrackInfo>,
     source: Option<String>,
     track_id: Option<String>,
+    last_headers: HashMap<String, String>,
+    last_atmos_kind: Option<AtmosContainerKind>,
     output: Option<AudioOutput>,
     dsp: DspChain,
     resampler: StereoResampler,
     metrics: Arc<BufferMetrics>,
     playing: bool,
     eof_reached: bool,
+    volume: f32,
     bit_perfect: bool,
     atmos_mode: AtmosRenderMode,
+    atmos_engine_pref: AtmosEnginePreference,
+    active_atmos_engine: Option<AtmosEnginePreference>,
     selected_device: Option<String>,
     origin: Option<String>,
     proxy: Option<EventLoopProxy<UserEvent>>,
@@ -209,6 +232,14 @@ struct WorkerState {
 }
 
 fn current_position_sec(st: &WorkerState) -> f64 {
+    if let Some(na) = st.native_atmos.as_ref() {
+        let pos = na.position_sec().max(0.0);
+        return if let Some(dur) = st.track_info.as_ref().and_then(|i| i.duration_sec) {
+            pos.min(dur)
+        } else {
+            pos
+        };
+    }
     let decoded = st.decoder.as_ref().map(|d| d.position_sec()).unwrap_or(0.0);
     let buffered = st
         .output
@@ -223,20 +254,290 @@ fn current_position_sec(st: &WorkerState) -> f64 {
     }
 }
 
+/// Enforces strict mutual exclusion between macOS AVFoundation Native Atmos and
+/// CoreAudio/cpal/Cavern output so both pipelines can never run simultaneously.
+fn stop_active_playback(st: &mut WorkerState) {
+    if let Some(mut na) = st.native_atmos.take() {
+        na.stop();
+    }
+    if let Some(prev) = st.decoder.take() {
+        prev.stop_if_atmos();
+    }
+    if let Some(out) = &st.output {
+        out.set_playing(false);
+    }
+    // Drop any previous output before opening a new stream so CoreAudio
+    // Hog Mode is released cleanly prior to hardware sample-rate switching.
+    st.output = None;
+    st.active_atmos_engine = None;
+    st.playing = false;
+    st.eof_reached = false;
+}
+
+fn try_open_native_atmos(
+    st: &mut WorkerState,
+    snapshot: &Arc<Mutex<EngineSnapshot>>,
+    source: &str,
+    start_sec: f64,
+    should_play: bool,
+) -> bool {
+    if st.atmos_engine_pref != AtmosEnginePreference::Native
+        || !detect_native_atmos_support()
+        || !is_avfoundation_compatible_atmos(source, false)
+        || is_remote_source(source)
+    {
+        return false;
+    }
+
+    let probe_spec = StreamSpec {
+        source: source.to_string(),
+        headers: HashMap::new(),
+        cache_limit_bytes: DEFAULT_STREAM_CACHE_BYTES,
+    };
+    let Ok(mut stream) = AudioStream::open(&probe_spec, None) else {
+        return false;
+    };
+    let lower = source.to_ascii_lowercase();
+    let Ok(Some(AtmosContainerKind::Eac3)) = detect_atmos(&mut stream, &lower) else {
+        // Non-Atmos MP4/M4A (ALAC/AAC) or TrueHD Atmos must NEVER touch AVFoundation.
+        return false;
+    };
+
+    let Ok(normalized) = normalize_local_source(source) else {
+        return false;
+    };
+    let normalized_str = normalized.to_string_lossy();
+    let Some(mut player) = NativeAtmosPlayer::new() else {
+        return false;
+    };
+    let Ok(duration_sec) = player.open(&normalized_str) else {
+        // Silent automatic fallback to VANTA Dolby Atmos (Cavern)
+        return false;
+    };
+
+    player.set_volume(st.volume);
+    if start_sec > 0.0 {
+        let _ = player.seek(start_sec);
+    }
+    if should_play {
+        player.play();
+    }
+
+    let default_dev = AudioOutput::list_devices()
+        .into_iter()
+        .find(|d| d.is_default);
+    let output_device = default_dev
+        .as_ref()
+        .map(|d| d.name.clone())
+        .or_else(AudioOutput::current_default_device_name);
+    let output_device_type = default_dev.as_ref().map(|d| d.device_type.clone());
+    let output_max_sample_rate = default_dev.as_ref().map(|d| d.max_sample_rate);
+
+    let info = DecodedTrackInfo {
+        codec_badge: "DOLBY ATMOS".to_string(),
+        sample_rate: 48_000,
+        output_sample_rate: 48_000,
+        bit_depth: 24,
+        channels: 2,
+        duration_sec,
+        is_dop: false,
+        is_atmos: true,
+        atmos_object_count: 16,
+        default_track_lufs: -24.0,
+    };
+
+    let clamped_pos = if let Some(dur) = duration_sec {
+        start_sec.clamp(0.0, dur)
+    } else {
+        start_sec.max(0.0)
+    };
+
+    if let Ok(mut snap) = snapshot.lock() {
+        snap.source = st.source.clone();
+        snap.track_id = st.track_id.clone();
+        snap.duration = duration_sec;
+        snap.duration_sec = duration_sec;
+        snap.codec_badge = Some(info.codec_badge.clone());
+        snap.sample_rate = Some(info.sample_rate);
+        snap.output_sample_rate = Some(info.output_sample_rate);
+        snap.output_max_sample_rate = output_max_sample_rate;
+        snap.output_device = output_device;
+        snap.output_device_type = output_device_type;
+        snap.exclusive_mode = false;
+        snap.bit_depth = Some(info.bit_depth);
+        snap.channels = Some(info.channels);
+        snap.is_dop = false;
+        snap.is_atmos = true;
+        snap.atmos_object_count = info.atmos_object_count;
+        snap.atmos_engine = st.atmos_engine_pref.as_str();
+        snap.active_atmos_engine = Some(AtmosEnginePreference::Native.as_str());
+        snap.native_atmos_supported = true;
+        snap.played_frames = 0;
+        snap.position = clamped_pos;
+        snap.position_sec = clamped_pos;
+    }
+
+    st.native_atmos = Some(player);
+    st.track_info = Some(info);
+    st.last_atmos_kind = Some(AtmosContainerKind::Eac3);
+    st.active_atmos_engine = Some(AtmosEnginePreference::Native);
+    st.playing = should_play;
+    st.last_telemetry = Instant::now();
+    let state_label = if should_play { "playing" } else { "paused" };
+    sync_snapshot(st, snapshot, state_label);
+    emit_state_change(st, state_label);
+    emit_progress(st, snapshot, state_label);
+    true
+}
+
+fn open_track(
+    st: &mut WorkerState,
+    snapshot: &Arc<Mutex<EngineSnapshot>>,
+    source: String,
+    track_id: Option<String>,
+    headers: HashMap<String, String>,
+    start_sec: f64,
+    should_play: bool,
+) {
+    stop_active_playback(st);
+    st.source = Some(source.clone());
+    st.track_id = track_id.or_else(|| Some(source.clone()));
+    st.last_headers = headers.clone();
+    st.last_atmos_kind = None;
+    st.metrics = Arc::new(BufferMetrics::default());
+
+    if try_open_native_atmos(st, snapshot, &source, start_sec, should_play) {
+        return;
+    }
+
+    let supported_rates = AudioOutput::supported_rates(st.selected_device.as_deref());
+    let spec = StreamSpec {
+        source: source.clone(),
+        headers,
+        cache_limit_bytes: DEFAULT_STREAM_CACHE_BYTES,
+    };
+
+    match ActiveDecoder::open(
+        &spec,
+        Some(Arc::clone(&st.metrics)),
+        st.bit_perfect,
+        &supported_rates,
+        st.atmos_mode,
+    ) {
+        Ok((mut dec, info)) => {
+            if start_sec > 0.0 {
+                let _ = dec.seek_sec(start_sec);
+            }
+            match AudioOutput::open(
+                st.selected_device.as_deref(),
+                info.output_sample_rate,
+                st.bit_perfect,
+            ) {
+                Ok(out) => {
+                    st.resampler
+                        .configure(info.output_sample_rate, out.sample_rate);
+                    st.dsp.set_sample_rate(out.sample_rate);
+                    st.dsp.set_track_lufs(info.default_track_lufs);
+                    st.dsp.set_bypass(st.bit_perfect || info.is_dop);
+                    st.dsp.reset_states();
+                    st.dsp.trigger_fade_in();
+                    out.set_playing(should_play);
+
+                    let active_engine = if info.is_atmos {
+                        Some(AtmosEnginePreference::Vanta)
+                    } else {
+                        None
+                    };
+                    st.last_atmos_kind = if info.is_atmos {
+                        let is_truehd = info.codec_badge.contains("TRUEHD")
+                            || info.codec_badge.contains("LOSSLESS")
+                            || info.codec_badge.contains("HI-RES")
+                            || !is_avfoundation_compatible_atmos(&source, false);
+                        Some(if is_truehd {
+                            AtmosContainerKind::TrueHd
+                        } else {
+                            AtmosContainerKind::Eac3
+                        })
+                    } else {
+                        None
+                    };
+                    st.active_atmos_engine = active_engine;
+
+                    if let Ok(mut snap) = snapshot.lock() {
+                        snap.source = st.source.clone();
+                        snap.track_id = st.track_id.clone();
+                        snap.duration = info.duration_sec;
+                        snap.duration_sec = info.duration_sec;
+                        snap.codec_badge = Some(info.codec_badge.clone());
+                        snap.sample_rate = Some(info.sample_rate);
+                        snap.output_sample_rate = Some(out.sample_rate);
+                        snap.output_max_sample_rate = Some(out.max_sample_rate);
+                        snap.output_device = Some(out.device_name.clone());
+                        snap.output_device_type = Some(out.device_type.clone());
+                        snap.exclusive_mode = out.is_exclusive_active();
+                        snap.bit_depth = Some(info.bit_depth);
+                        snap.channels = Some(info.channels);
+                        snap.is_dop = info.is_dop;
+                        snap.is_atmos = info.is_atmos;
+                        snap.atmos_object_count = info.atmos_object_count;
+                        snap.atmos_engine = st.atmos_engine_pref.as_str();
+                        snap.active_atmos_engine =
+                            active_engine.map(AtmosEnginePreference::as_str);
+                        snap.played_frames = 0;
+                        snap.position = start_sec;
+                        snap.position_sec = start_sec;
+                    }
+
+                    st.output = Some(out);
+                    st.decoder = Some(dec);
+                    st.track_info = Some(info);
+                    st.playing = should_play;
+                    st.last_telemetry = Instant::now();
+                    let state_label = if should_play { "playing" } else { "paused" };
+                    sync_snapshot(st, snapshot, state_label);
+                    emit_state_change(st, state_label);
+                    emit_progress(st, snapshot, state_label);
+                }
+                Err(err) => {
+                    dec.stop_if_atmos();
+                    sync_snapshot(st, snapshot, "error");
+                    emit_state_change(st, "error");
+                    emit_event(st, "error", serde_json::json!({ "message": err }));
+                }
+            }
+        }
+        Err(err) => {
+            sync_snapshot(st, snapshot, "error");
+            emit_state_change(st, "error");
+            emit_event(
+                st,
+                "error",
+                serde_json::json!({ "message": err.to_string() }),
+            );
+        }
+    }
+}
+
 fn run_worker(rx: Receiver<EngineCommand>, snapshot: Arc<Mutex<EngineSnapshot>>) {
     let mut st = WorkerState {
         decoder: None,
+        native_atmos: None,
         track_info: None,
         source: None,
         track_id: None,
+        last_headers: HashMap::new(),
+        last_atmos_kind: None,
         output: None,
         dsp: DspChain::new(48_000),
         resampler: StereoResampler::new(48_000, 48_000),
         metrics: Arc::new(BufferMetrics::default()),
         playing: false,
         eof_reached: false,
+        volume: 1.0,
         bit_perfect: false,
         atmos_mode: AtmosRenderMode::Binaural,
+        atmos_engine_pref: AtmosEnginePreference::Vanta,
+        active_atmos_engine: None,
         selected_device: None,
         origin: None,
         proxy: None,
@@ -249,7 +550,7 @@ fn run_worker(rx: Receiver<EngineCommand>, snapshot: Arc<Mutex<EngineSnapshot>>)
     loop {
         // Stay awake while actively playing (including while draining the tail after EOF).
         // When paused or idle, block on the command channel -> 0% CPU usage.
-        let cmd_opt = if st.playing && st.decoder.is_some() {
+        let cmd_opt = if st.playing && (st.decoder.is_some() || st.native_atmos.is_some()) {
             match rx.try_recv() {
                 Ok(cmd) => Some(cmd),
                 Err(mpsc::TryRecvError::Empty) => None,
@@ -269,88 +570,11 @@ fn run_worker(rx: Receiver<EngineCommand>, snapshot: Arc<Mutex<EngineSnapshot>>)
             continue;
         }
 
-        // Decode / DSP plane: keep the lock-free SPSC ring buffer comfortably fed.
-        let need_decode = !st.eof_reached
-            && st
-                .output
-                .as_ref()
-                .is_some_and(|out| out.vacant_floats() >= DECODE_CHUNK_FRAMES * 2);
-
-        if need_decode {
-            if let Some(dec) = st.decoder.as_mut() {
-                match dec.decode_frames(&mut st.decode_buf) {
-                    Ok(0) => {
-                        st.eof_reached = true;
-                    }
-                    Ok(frames) => {
-                        let raw_floats = frames * 2;
-                        let out_floats = if st.resampler.is_active() {
-                            let resampled_frames = st
-                                .resampler
-                                .process(&st.decode_buf[..raw_floats], &mut st.resample_buf);
-                            let f = resampled_frames * 2;
-                            if f > 0 {
-                                st.dsp.process_interleaved_stereo(&mut st.resample_buf[..f]);
-                            }
-                            f
-                        } else {
-                            st.dsp.process_interleaved_stereo(&mut st.decode_buf[..raw_floats]);
-                            raw_floats
-                        };
-                        if out_floats > 0 {
-                            let mut offset = 0;
-                            while offset < out_floats && st.playing {
-                                let pushed = if let Some(out) = st.output.as_mut() {
-                                    let slice = if st.resampler.is_active() {
-                                        &st.resample_buf[offset..out_floats]
-                                    } else {
-                                        &st.decode_buf[offset..out_floats]
-                                    };
-                                    out.push_stereo(slice)
-                                } else {
-                                    break;
-                                };
-                                offset += pushed;
-                                if offset < out_floats {
-                                    // Poll commands while waiting for ringbuf space so
-                                    // Pause/Seek/Stop respond immediately without waiting.
-                                    if let Ok(cmd) = rx.try_recv() {
-                                        if !handle_command(cmd, &mut st, &snapshot) {
-                                            return;
-                                        }
-                                        break;
-                                    }
-                                    std::thread::sleep(Duration::from_millis(4));
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        st.playing = false;
-                        if let Some(out) = &st.output {
-                            out.set_playing(false);
-                        }
-                        sync_snapshot(&st, &snapshot, "error");
-                        emit_state_change(&st, "error");
-                        emit_event(
-                            &st,
-                            "error",
-                            serde_json::json!({ "message": err.to_string() }),
-                        );
-                    }
-                }
-            }
-        } else if st.eof_reached {
-            // Wait until the ring buffer drains before emitting trackEnd.
-            let remaining = st.output.as_ref().map(|o| o.occupied_frames()).unwrap_or(0);
-            if remaining == 0 {
+        if let Some(na) = st.native_atmos.as_mut() {
+            if na.has_ended() {
                 st.playing = false;
-                if let Some(out) = &st.output {
-                    out.set_playing(false);
-                }
-                if let Some(dec) = &st.decoder {
-                    dec.stop_if_atmos();
-                }
+                st.eof_reached = true;
+                na.pause();
                 sync_snapshot(&st, &snapshot, "ended");
                 emit_state_change(&st, "ended");
                 emit_event(
@@ -362,16 +586,115 @@ fn run_worker(rx: Receiver<EngineCommand>, snapshot: Arc<Mutex<EngineSnapshot>>)
                     }),
                 );
             } else {
-                std::thread::sleep(Duration::from_millis(12));
+                std::thread::sleep(Duration::from_millis(25));
             }
         } else {
-            // Ring buffer is healthy; sleep briefly so CPU stays near 0%.
-            std::thread::sleep(Duration::from_millis(10));
+            // Decode / DSP plane: keep the lock-free SPSC ring buffer comfortably fed.
+            let need_decode = !st.eof_reached
+                && st
+                    .output
+                    .as_ref()
+                    .is_some_and(|out| out.vacant_floats() >= DECODE_CHUNK_FRAMES * 2);
+
+            if need_decode {
+                if let Some(dec) = st.decoder.as_mut() {
+                    match dec.decode_frames(&mut st.decode_buf) {
+                        Ok(0) => {
+                            st.eof_reached = true;
+                        }
+                        Ok(frames) => {
+                            let raw_floats = frames * 2;
+                            let out_floats = if st.resampler.is_active() {
+                                let resampled_frames = st
+                                    .resampler
+                                    .process(&st.decode_buf[..raw_floats], &mut st.resample_buf);
+                                let f = resampled_frames * 2;
+                                if f > 0 {
+                                    st.dsp.process_interleaved_stereo(&mut st.resample_buf[..f]);
+                                }
+                                f
+                            } else {
+                                st.dsp
+                                    .process_interleaved_stereo(&mut st.decode_buf[..raw_floats]);
+                                raw_floats
+                            };
+                            if out_floats > 0 {
+                                let mut offset = 0;
+                                while offset < out_floats && st.playing {
+                                    let pushed = if let Some(out) = st.output.as_mut() {
+                                        let slice = if st.resampler.is_active() {
+                                            &st.resample_buf[offset..out_floats]
+                                        } else {
+                                            &st.decode_buf[offset..out_floats]
+                                        };
+                                        out.push_stereo(slice)
+                                    } else {
+                                        break;
+                                    };
+                                    offset += pushed;
+                                    if offset < out_floats {
+                                        // Poll commands while waiting for ringbuf space so
+                                        // Pause/Seek/Stop respond immediately without waiting.
+                                        if let Ok(cmd) = rx.try_recv() {
+                                            if !handle_command(cmd, &mut st, &snapshot) {
+                                                return;
+                                            }
+                                            break;
+                                        }
+                                        std::thread::sleep(Duration::from_millis(4));
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            st.playing = false;
+                            if let Some(out) = &st.output {
+                                out.set_playing(false);
+                            }
+                            sync_snapshot(&st, &snapshot, "error");
+                            emit_state_change(&st, "error");
+                            emit_event(
+                                &st,
+                                "error",
+                                serde_json::json!({ "message": err.to_string() }),
+                            );
+                        }
+                    }
+                }
+            } else if st.eof_reached {
+                // Wait until the ring buffer drains before emitting trackEnd.
+                let remaining = st.output.as_ref().map(|o| o.occupied_frames()).unwrap_or(0);
+                if remaining == 0 {
+                    st.playing = false;
+                    if let Some(out) = &st.output {
+                        out.set_playing(false);
+                    }
+                    if let Some(dec) = &st.decoder {
+                        dec.stop_if_atmos();
+                    }
+                    sync_snapshot(&st, &snapshot, "ended");
+                    emit_state_change(&st, "ended");
+                    emit_event(
+                        &st,
+                        "trackEnd",
+                        serde_json::json!({
+                            "trackId": st.track_id.as_deref().or(st.source.as_deref()),
+                            "source": st.source.as_deref(),
+                        }),
+                    );
+                } else {
+                    std::thread::sleep(Duration::from_millis(12));
+                }
+            } else {
+                // Ring buffer is healthy; sleep briefly so CPU stays near 0%.
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
 
         // Auto-detect OS default output device hot-swaps (e.g., plugging in headphones
         // or connecting Bluetooth) while playing on system default.
         if st.playing
+            && st.native_atmos.is_none()
             && st.selected_device.is_none()
             && st.last_device_check.elapsed() >= DEVICE_POLL_INTERVAL
         {
@@ -409,10 +732,7 @@ fn run_worker(rx: Receiver<EngineCommand>, snapshot: Arc<Mutex<EngineSnapshot>>)
         }
     }
 
-    if let Some(dec) = &st.decoder {
-        dec.stop_if_atmos();
-    }
-    st.output = None;
+    stop_active_playback(&mut st);
     CavernSupervisor::global().shutdown();
 }
 
@@ -430,105 +750,15 @@ fn handle_command(
             start_sec,
             proxy,
         } => {
-            if let Some(prev) = st.decoder.take() {
-                prev.stop_if_atmos();
-            }
-            // Drop any previous output before opening the new stream so CoreAudio
-            // Hog Mode is released cleanly prior to hardware sample-rate switching.
-            st.output = None;
-            st.playing = false;
-            st.eof_reached = false;
             st.origin = Some(origin);
             st.proxy = Some(proxy);
-            st.source = Some(source.clone());
-            st.track_id = track_id.or_else(|| Some(source.clone()));
-            st.metrics = Arc::new(BufferMetrics::default());
-
-            let supported_rates = AudioOutput::supported_rates(st.selected_device.as_deref());
-            let spec = StreamSpec {
-                source: source.clone(),
-                headers,
-                cache_limit_bytes: DEFAULT_STREAM_CACHE_BYTES,
-            };
-
-            match ActiveDecoder::open(
-                &spec,
-                Some(Arc::clone(&st.metrics)),
-                st.bit_perfect,
-                &supported_rates,
-                st.atmos_mode,
-            ) {
-                Ok((mut dec, info)) => {
-                    if start_sec > 0.0 {
-                        let _ = dec.seek_sec(start_sec);
-                    }
-                    match AudioOutput::open(
-                        st.selected_device.as_deref(),
-                        info.output_sample_rate,
-                        st.bit_perfect,
-                    ) {
-                        Ok(out) => {
-                            st.resampler
-                                .configure(info.output_sample_rate, out.sample_rate);
-                            st.dsp.set_sample_rate(out.sample_rate);
-                            st.dsp.set_track_lufs(info.default_track_lufs);
-                            st.dsp.set_bypass(st.bit_perfect || info.is_dop);
-                            st.dsp.reset_states();
-                            st.dsp.trigger_fade_in();
-                            out.set_playing(true);
-
-                            if let Ok(mut snap) = snapshot.lock() {
-                                snap.source = st.source.clone();
-                                snap.track_id = st.track_id.clone();
-                                snap.duration = info.duration_sec;
-                                snap.duration_sec = info.duration_sec;
-                                snap.codec_badge = Some(info.codec_badge.clone());
-                                snap.sample_rate = Some(info.sample_rate);
-                                snap.output_sample_rate = Some(out.sample_rate);
-                                snap.output_max_sample_rate = Some(out.max_sample_rate);
-                                snap.output_device = Some(out.device_name.clone());
-                                snap.output_device_type = Some(out.device_type.clone());
-                                snap.exclusive_mode = out.is_exclusive_active();
-                                snap.bit_depth = Some(info.bit_depth);
-                                snap.channels = Some(info.channels);
-                                snap.is_dop = info.is_dop;
-                                snap.is_atmos = info.is_atmos;
-                                snap.atmos_object_count = info.atmos_object_count;
-                                snap.played_frames = 0;
-                                snap.position = start_sec;
-                                snap.position_sec = start_sec;
-                            }
-
-                            st.output = Some(out);
-                            st.decoder = Some(dec);
-                            st.track_info = Some(info);
-                            st.playing = true;
-                            st.last_telemetry = Instant::now();
-                            sync_snapshot(st, snapshot, "playing");
-                            emit_state_change(st, "playing");
-                            emit_progress(st, snapshot, "playing");
-                        }
-                        Err(err) => {
-                            dec.stop_if_atmos();
-                            sync_snapshot(st, snapshot, "error");
-                            emit_state_change(st, "error");
-                            emit_event(st, "error", serde_json::json!({ "message": err }));
-                        }
-                    }
-                }
-                Err(err) => {
-                    sync_snapshot(st, snapshot, "error");
-                    emit_state_change(st, "error");
-                    emit_event(
-                        st,
-                        "error",
-                        serde_json::json!({ "message": err.to_string() }),
-                    );
-                }
-            }
+            open_track(st, snapshot, source, track_id, headers, start_sec, true);
         }
         EngineCommand::Pause => {
             st.playing = false;
+            if let Some(na) = st.native_atmos.as_mut() {
+                na.pause();
+            }
             if let Some(out) = &st.output {
                 out.set_playing(false);
             }
@@ -537,12 +767,16 @@ fn handle_command(
             emit_progress(st, snapshot, "paused");
         }
         EngineCommand::Resume => {
-            if st.decoder.is_some() && !st.eof_reached {
-                st.dsp.trigger_fade_in();
+            if (st.decoder.is_some() || st.native_atmos.is_some()) && !st.eof_reached {
                 st.playing = true;
                 st.last_telemetry = Instant::now();
-                if let Some(out) = &st.output {
-                    out.set_playing(true);
+                if let Some(na) = st.native_atmos.as_mut() {
+                    na.play();
+                } else {
+                    st.dsp.trigger_fade_in();
+                    if let Some(out) = &st.output {
+                        out.set_playing(true);
+                    }
                 }
                 sync_snapshot(st, snapshot, "playing");
                 emit_state_change(st, "playing");
@@ -550,23 +784,38 @@ fn handle_command(
             }
         }
         EngineCommand::Stop => {
-            st.playing = false;
-            st.eof_reached = false;
-            if let Some(out) = &st.output {
-                out.set_playing(false);
-            }
-            if let Some(dec) = st.decoder.take() {
-                dec.stop_if_atmos();
-            }
-            st.output = None;
+            stop_active_playback(st);
             st.track_info = None;
             st.source = None;
             st.track_id = None;
+            st.last_headers.clear();
+            st.last_atmos_kind = None;
+            if let Ok(mut snap) = snapshot.lock() {
+                snap.active_atmos_engine = None;
+            }
             sync_snapshot(st, snapshot, "idle");
             emit_state_change(st, "idle");
         }
         EngineCommand::Seek(sec) => {
-            if let Some(dec) = st.decoder.as_mut() {
+            if let Some(na) = st.native_atmos.as_mut() {
+                let clamped = if let Some(dur) = st.track_info.as_ref().and_then(|i| i.duration_sec)
+                {
+                    sec.clamp(0.0, dur)
+                } else {
+                    sec.max(0.0)
+                };
+                if na.seek(clamped) {
+                    st.eof_reached = false;
+                    st.last_telemetry = Instant::now();
+                    let state_label = if st.playing { "playing" } else { "paused" };
+                    let pos = na.position_sec().max(0.0);
+                    if let Ok(mut snap) = snapshot.lock() {
+                        snap.position = pos;
+                        snap.position_sec = pos;
+                    }
+                    emit_progress_at(st, snapshot, state_label, pos);
+                }
+            } else if let Some(dec) = st.decoder.as_mut() {
                 if dec.seek_sec(sec).is_ok() {
                     if let Some(out) = &st.output {
                         out.request_flush();
@@ -586,9 +835,14 @@ fn handle_command(
             }
         }
         EngineCommand::SetVolume(vol) => {
-            st.dsp.set_volume(vol);
+            let clamped = vol.clamp(0.0, 1.0);
+            st.volume = clamped;
+            st.dsp.set_volume(clamped);
+            if let Some(na) = st.native_atmos.as_mut() {
+                na.set_volume(clamped);
+            }
             if let Ok(mut snap) = snapshot.lock() {
-                snap.volume = vol.clamp(0.0, 1.0);
+                snap.volume = clamped;
             }
         }
         EngineCommand::SetEq(bands) => {
@@ -610,6 +864,56 @@ fn handle_command(
                 snap.atmos_mode = mode.as_str();
             }
         }
+        EngineCommand::SetAtmosEngine(requested) => {
+            let native_supported = detect_native_atmos_support();
+            let sanitized = sanitize_atmos_engine_preference(requested, native_supported);
+            st.atmos_engine_pref = sanitized;
+            if let Ok(mut snap) = snapshot.lock() {
+                snap.atmos_engine = sanitized.as_str();
+                snap.native_atmos_supported = native_supported;
+            }
+
+            let is_atmos_loaded = st.track_info.as_ref().is_some_and(|i| i.is_atmos);
+            if is_atmos_loaded {
+                if let Some(source) = st.source.clone() {
+                    let is_truehd = st.last_atmos_kind == Some(AtmosContainerKind::TrueHd);
+                    let target_engine = resolve_effective_atmos_engine(
+                        sanitized,
+                        native_supported,
+                        true,
+                        &source,
+                        is_truehd,
+                    );
+                    if target_engine != st.active_atmos_engine {
+                        let resume_pos = current_position_sec(st);
+                        let was_playing = st.playing;
+                        let track_id = st.track_id.clone();
+                        let headers = st.last_headers.clone();
+                        open_track(
+                            st,
+                            snapshot,
+                            source,
+                            track_id,
+                            headers,
+                            resume_pos,
+                            was_playing,
+                        );
+                        return true;
+                    }
+                }
+            }
+
+            let state_label = if st.playing {
+                "playing"
+            } else if st.eof_reached {
+                "ended"
+            } else if st.decoder.is_some() || st.native_atmos.is_some() {
+                "paused"
+            } else {
+                "idle"
+            };
+            emit_state_change(st, state_label);
+        }
         EngineCommand::SetBitPerfect(enabled) => {
             st.bit_perfect = enabled;
             let is_dop = st.track_info.as_ref().is_some_and(|i| i.is_dop);
@@ -627,24 +931,27 @@ fn handle_command(
         }
         EngineCommand::SelectOutputDevice(dev_id) => {
             st.selected_device = dev_id.clone();
-            if let Some(info) = &st.track_info {
-                let target_sr = info.output_sample_rate;
-                // Drop previous output first to release any CoreAudio Hog Mode cleanly.
-                st.output = None;
-                if let Ok(new_out) = AudioOutput::open(dev_id.as_deref(), target_sr, st.bit_perfect)
-                {
-                    st.resampler.configure(target_sr, new_out.sample_rate);
-                    st.dsp.set_sample_rate(new_out.sample_rate);
-                    st.dsp.trigger_fade_in();
-                    new_out.set_playing(st.playing);
-                    if let Ok(mut snap) = snapshot.lock() {
-                        snap.output_device = Some(new_out.device_name.clone());
-                        snap.output_device_type = Some(new_out.device_type.clone());
-                        snap.output_max_sample_rate = Some(new_out.max_sample_rate);
-                        snap.output_sample_rate = Some(new_out.sample_rate);
-                        snap.exclusive_mode = new_out.is_exclusive_active();
+            if st.native_atmos.is_none() {
+                if let Some(info) = &st.track_info {
+                    let target_sr = info.output_sample_rate;
+                    // Drop previous output first to release any CoreAudio Hog Mode cleanly.
+                    st.output = None;
+                    if let Ok(new_out) =
+                        AudioOutput::open(dev_id.as_deref(), target_sr, st.bit_perfect)
+                    {
+                        st.resampler.configure(target_sr, new_out.sample_rate);
+                        st.dsp.set_sample_rate(new_out.sample_rate);
+                        st.dsp.trigger_fade_in();
+                        new_out.set_playing(st.playing);
+                        if let Ok(mut snap) = snapshot.lock() {
+                            snap.output_device = Some(new_out.device_name.clone());
+                            snap.output_device_type = Some(new_out.device_type.clone());
+                            snap.output_max_sample_rate = Some(new_out.max_sample_rate);
+                            snap.output_sample_rate = Some(new_out.sample_rate);
+                            snap.exclusive_mode = new_out.is_exclusive_active();
+                        }
+                        st.output = Some(new_out);
                     }
-                    st.output = Some(new_out);
                 }
             }
         }
@@ -670,6 +977,9 @@ fn sync_snapshot(
         snap.duration_sec = dur;
         snap.buffered_bytes = st.metrics.buffered_bytes.load(Ordering::Relaxed);
         snap.total_bytes = st.metrics.total_bytes.load(Ordering::Relaxed);
+        snap.atmos_engine = st.atmos_engine_pref.as_str();
+        snap.active_atmos_engine = st.active_atmos_engine.map(AtmosEnginePreference::as_str);
+        snap.native_atmos_supported = detect_native_atmos_support();
         snap.exclusive_mode = st
             .output
             .as_ref()
@@ -691,6 +1001,9 @@ fn emit_state_change(st: &WorkerState, state_label: &'static str) {
             "durationSec": dur,
             "trackId": st.track_id.as_deref(),
             "source": st.source.as_deref(),
+            "atmosEngine": st.atmos_engine_pref.as_str(),
+            "activeAtmosEngine": st.active_atmos_engine.map(AtmosEnginePreference::as_str),
+            "nativeAtmosSupported": detect_native_atmos_support(),
         }),
     );
 }

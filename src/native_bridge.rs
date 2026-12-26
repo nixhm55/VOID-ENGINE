@@ -327,10 +327,12 @@ pub(crate) fn configure(
     #[cfg(all(feature = "audio", not(target_os = "android")))]
     let builder = {
         let atmos_supported = audio_bridge::is_atmos_supported();
+        let native_atmos_supported = audio_bridge::is_native_atmos_supported();
         builder
             .with_initialization_script(format!(
-                "window.__voidAtmosSupported = {};",
-                if atmos_supported { "true" } else { "false" }
+                "window.__voidAtmosSupported = {};\nwindow.__voidNativeAtmosSupported = {};",
+                if atmos_supported { "true" } else { "false" },
+                if native_atmos_supported { "true" } else { "false" }
             ))
             .with_initialization_script(include_str!("native_bridge/audio-shim.js"))
     };

@@ -60,6 +60,7 @@
   const voidAudio = Object.freeze({
     version: '1.0.0',
     atmosSupported: Boolean(window.__voidAtmosSupported),
+    nativeAtmosSupported: Boolean(window.__voidNativeAtmosSupported),
     play(source, options = {}) {
       const payload = typeof source === 'string' ? { ...options, source } : { ...(source || {}) };
       return call('audio.play', payload);
@@ -90,6 +91,9 @@
     },
     setAtmosMode(mode) {
       return call('audio.setAtmosMode', { mode: String(mode || 'binaural') });
+    },
+    setAtmosEngine(engine) {
+      return call('audio.setAtmosEngine', { engine: String(engine || 'vanta') });
     },
     setBitPerfect(enabled) {
       return call('audio.setBitPerfect', { enabled: Boolean(enabled) });
