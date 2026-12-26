@@ -1,3 +1,5 @@
+#if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
+
 #import <AVFoundation/AVFoundation.h>
 #import <CoreMedia/CoreMedia.h>
 #import <Foundation/Foundation.h>
@@ -361,3 +363,5 @@ bool void_macos_atmos_has_ended(void *handle) {
         }
     }
 }
+
+#endif // defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))

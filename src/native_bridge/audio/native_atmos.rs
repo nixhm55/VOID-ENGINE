@@ -1,4 +1,4 @@
-#[cfg(all(feature = "max", target_os = "macos"))]
+#[cfg(all(feature = "max", target_os = "macos", target_arch = "aarch64"))]
 use std::{
     ffi::{c_char, c_void, CString},
     sync::OnceLock,
@@ -26,7 +26,7 @@ impl AtmosEnginePreference {
     }
 }
 
-#[cfg(all(feature = "max", target_os = "macos"))]
+#[cfg(all(feature = "max", target_os = "macos", target_arch = "aarch64"))]
 unsafe extern "C" {
     fn void_macos_atmos_is_supported() -> bool;
     fn void_macos_atmos_create() -> *mut c_void;
@@ -51,12 +51,12 @@ unsafe extern "C" {
 /// Spatial Audio / Dolby Atmos support (Apple Silicon + macOS 12+ Spatial Audio).
 /// Always returns `false` on Windows, Linux, Intel Macs, or non-`max` builds.
 pub(crate) fn detect_native_atmos_support() -> bool {
-    #[cfg(all(feature = "max", target_os = "macos"))]
+    #[cfg(all(feature = "max", target_os = "macos", target_arch = "aarch64"))]
     {
         static CACHED: OnceLock<bool> = OnceLock::new();
         *CACHED.get_or_init(|| unsafe { void_macos_atmos_is_supported() })
     }
-    #[cfg(not(all(feature = "max", target_os = "macos")))]
+    #[cfg(not(all(feature = "max", target_os = "macos", target_arch = "aarch64")))]
     {
         false
     }
@@ -111,15 +111,15 @@ pub(crate) fn resolve_effective_atmos_engine(
     }
 }
 
-#[cfg(all(feature = "max", target_os = "macos"))]
+#[cfg(all(feature = "max", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) struct NativeAtmosPlayer {
     handle: *mut c_void,
 }
 
-#[cfg(all(feature = "max", target_os = "macos"))]
+#[cfg(all(feature = "max", target_os = "macos", target_arch = "aarch64"))]
 unsafe impl Send for NativeAtmosPlayer {}
 
-#[cfg(all(feature = "max", target_os = "macos"))]
+#[cfg(all(feature = "max", target_os = "macos", target_arch = "aarch64"))]
 impl NativeAtmosPlayer {
     pub(crate) fn new() -> Option<Self> {
         if !detect_native_atmos_support() {
@@ -183,7 +183,7 @@ impl NativeAtmosPlayer {
     }
 }
 
-#[cfg(all(feature = "max", target_os = "macos"))]
+#[cfg(all(feature = "max", target_os = "macos", target_arch = "aarch64"))]
 impl Drop for NativeAtmosPlayer {
     fn drop(&mut self) {
         if !self.handle.is_null() {
@@ -193,10 +193,10 @@ impl Drop for NativeAtmosPlayer {
     }
 }
 
-#[cfg(not(all(feature = "max", target_os = "macos")))]
+#[cfg(not(all(feature = "max", target_os = "macos", target_arch = "aarch64")))]
 pub(crate) struct NativeAtmosPlayer;
 
-#[cfg(not(all(feature = "max", target_os = "macos")))]
+#[cfg(not(all(feature = "max", target_os = "macos", target_arch = "aarch64")))]
 impl NativeAtmosPlayer {
     pub(crate) fn new() -> Option<Self> {
         None
@@ -250,7 +250,7 @@ mod tests {
         );
 
         // On non-macOS or non-max builds, detect_native_atmos_support() is always false
-        #[cfg(not(all(feature = "max", target_os = "macos")))]
+        #[cfg(not(all(feature = "max", target_os = "macos", target_arch = "aarch64")))]
         assert!(!detect_native_atmos_support());
     }
 
