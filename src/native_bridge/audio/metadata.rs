@@ -1,7 +1,7 @@
 use super::{
     decoder::{
-        detect_atmos, fixup_codec_params, parse_truehd_sample_rate, resolved_bit_depth,
-        AtmosContainerKind,
+        atmos_codec_badge, detect_atmos, fixup_codec_params, parse_truehd_sample_rate,
+        resolved_bit_depth, AtmosContainerKind,
     },
     dsd::{probe_dsd, read_dsf_id3v2_tail},
     stream::{
@@ -36,6 +36,9 @@ pub(crate) const SUPPORTED_AUDIO_EXTENSIONS: &[&str] = &[
 const MAX_SCAN_DEPTH: usize = 16;
 const MAX_SCAN_FILES: usize = 20_000;
 const MAX_SIDECAR_LYRICS_BYTES: u64 = 512 * 1024;
+const MAX_FOLDER_COVER_BYTES: u64 = 15 * 1024 * 1024;
+const MAX_MATROSKA_META_ELEM_BYTES: usize = 2 * 1024 * 1024;
+const MAX_MATROSKA_ATTACHMENTS_BYTES: usize = 20 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -110,20 +113,45 @@ pub(crate) fn probe_metadata(
             parse_id3v2_into(&id3_bytes, &mut meta);
         }
         maybe_load_sidecar_lyrics(local_path.as_deref(), &mut meta);
+        maybe_load_folder_cover(local_path.as_deref(), &mut meta);
         return Ok(meta);
     }
 
     // 2. Check Dolby Atmos (E-AC-3 JOC or Lossless TrueHD/MLP in raw, MP4, or Matroska)
     let atmos_kind = detect_atmos(&mut stream, &lower)?;
+    let mut head_magic = [0u8; 16];
+    let head_len = stream.read_range_at(0, &mut head_magic).unwrap_or(0);
+    let is_matroska = head_len >= 4 && head_magic[0..4] == [0x1A, 0x45, 0xDF, 0xA3];
     let truehd_sr = if atmos_kind == Some(AtmosContainerKind::TrueHd) {
-        let mut thd_head = [0u8; 16];
-        stream
-            .read_range_at(0, &mut thd_head)
-            .ok()
-            .and_then(|n| parse_truehd_sample_rate(&thd_head[..n]))
+        parse_truehd_sample_rate(&head_magic[..head_len])
     } else {
         None
     };
+
+    let initial_sr = match atmos_kind {
+        Some(AtmosContainerKind::TrueHd) => truehd_sr.unwrap_or(48_000),
+        Some(AtmosContainerKind::Eac3) => 48_000,
+        None => 44_100,
+    };
+    let mut meta = TrackMetadata {
+        codec_badge: match atmos_kind {
+            Some(kind) => atmos_codec_badge(kind, initial_sr, true).to_string(),
+            None => "AUDIO".to_string(),
+        },
+        sample_rate: initial_sr,
+        bit_depth: if atmos_kind.is_some() { 24 } else { 16 },
+        channels: 2,
+        ..Default::default()
+    };
+
+    // 2b. Lightweight Matroska (.mka / .mkv) EBML parser for Info, Tracks, Tags & Attachments
+    // (handles Blu-ray TrueHD Atmos .mka rips with embedded cover.jpg and SeekHead pointers).
+    if is_matroska {
+        parse_matroska_metadata(&mut stream, &mut meta);
+        if let Some(kind) = atmos_kind {
+            meta.codec_badge = atmos_codec_badge(kind, meta.sample_rate, true).to_string();
+        }
+    }
 
     // 3. Probe container tags via Symphonia (ALAC, FLAC, MP4/Atmos, WAV, AIFF, MP3, AAC, OGG)
     stream.seek(SeekFrom::Start(0))?;
@@ -136,22 +164,6 @@ pub(crate) fn probe_metadata(
     if let Some(ext) = ext_lower.as_deref() {
         hint.with_extension(ext);
     }
-
-    let mut meta = TrackMetadata {
-        codec_badge: match atmos_kind {
-            Some(AtmosContainerKind::TrueHd) => "DOLBY ATMOS LOSSLESS".to_string(),
-            Some(AtmosContainerKind::Eac3) => "DOLBY ATMOS".to_string(),
-            None => "AUDIO".to_string(),
-        },
-        sample_rate: match atmos_kind {
-            Some(AtmosContainerKind::TrueHd) => truehd_sr.unwrap_or(48_000),
-            Some(AtmosContainerKind::Eac3) => 48_000,
-            None => 44_100,
-        },
-        bit_depth: if atmos_kind.is_some() { 24 } else { 16 },
-        channels: 2,
-        ..Default::default()
-    };
 
     if let Ok(mut probed) = symphonia::default::get_probe().format(
         &hint,
@@ -211,8 +223,645 @@ pub(crate) fn probe_metadata(
         }
     }
 
+    if let Some(kind) = atmos_kind {
+        meta.codec_badge = atmos_codec_badge(kind, meta.sample_rate, true).to_string();
+    }
+
     maybe_load_sidecar_lyrics(local_path.as_deref(), &mut meta);
+    maybe_load_folder_cover(local_path.as_deref(), &mut meta);
     Ok(meta)
+}
+
+/// Local folder cover art fallback for ALL audio formats when no embedded artwork is present.
+/// Search priority: preferred cover names (`cover.*`, `folder.*`, `front.*`, `album.*`) in the
+/// track's directory -> first valid image file directly in the track's directory -> matching
+/// images inside an `Artwork` or `Covers` subfolder (all capped at 15 MiB).
+pub(crate) fn maybe_load_folder_cover(audio_path: Option<&Path>, meta: &mut TrackMetadata) {
+    if meta.cover_data_url.is_some() {
+        return;
+    }
+    let Some(parent) = audio_path.and_then(|p| p.parent()) else {
+        return;
+    };
+    if let Some(img_path) = find_cover_image_in_dir(parent).or_else(|| find_cover_in_artwork_subdirs(parent)) {
+        if let Ok(bytes) = fs::read(&img_path) {
+            if let Some((cover_url, thumb_url)) = build_cover_data_urls(&bytes) {
+                meta.cover_data_url = Some(cover_url);
+                meta.cover_thumb_data_url = Some(thumb_url);
+            }
+        }
+    }
+}
+
+fn find_cover_in_artwork_subdirs(parent: &Path) -> Option<PathBuf> {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return None;
+    };
+    let mut subdirs: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| matches!(n.to_ascii_lowercase().as_str(), "artwork" | "covers"))
+        })
+        .map(|e| e.path())
+        .collect();
+    subdirs.sort();
+    for dir in subdirs {
+        if let Some(found) = find_cover_image_in_dir(&dir) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_cover_image_in_dir(dir: &Path) -> Option<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return None;
+    };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if !file_meta.is_file() || file_meta.len() == 0 || file_meta.len() > MAX_FOLDER_COVER_BYTES {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') || is_ignored_os_junk_file(name) {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        if matches!(ext.as_deref(), Some("jpg" | "jpeg" | "png" | "webp")) {
+            candidates.push(path);
+        }
+    }
+    candidates.sort();
+
+    // Prefer canonical cover filenames in priority order before generic album images.
+    for preferred_stem in ["cover", "folder", "front", "album"] {
+        if let Some(found) = candidates.iter().find(|p| {
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case(preferred_stem))
+        }) {
+            return Some(found.clone());
+        }
+    }
+    candidates.into_iter().next()
+}
+
+// --- Lightweight EBML / Matroska (.mka / .mkv) Metadata & Attachment Parser ---
+
+const EBML_ID_HEADER: u32 = 0x1A45_DFA3;
+const EBML_ID_SEGMENT: u32 = 0x1853_8067;
+const EBML_ID_SEEK_HEAD: u32 = 0x114D_9B74;
+const EBML_ID_SEEK: u32 = 0x4DBB;
+const EBML_ID_SEEK_ID: u32 = 0x53AB;
+const EBML_ID_SEEK_POSITION: u32 = 0x53AC;
+const EBML_ID_INFO: u32 = 0x1549_A966;
+const EBML_ID_TIMESTAMP_SCALE: u32 = 0x2AD7_B1;
+const EBML_ID_DURATION: u32 = 0x4489;
+const EBML_ID_TITLE: u32 = 0x7BA9;
+const EBML_ID_TRACKS: u32 = 0x1654_AE6B;
+const EBML_ID_TRACK_ENTRY: u32 = 0xAE;
+const EBML_ID_AUDIO: u32 = 0xE1;
+const EBML_ID_SAMPLING_FREQ: u32 = 0xB5;
+const EBML_ID_CHANNELS: u32 = 0x9F;
+const EBML_ID_BIT_DEPTH: u32 = 0x6264;
+const EBML_ID_CLUSTER: u32 = 0x1F43_B675;
+const EBML_ID_ATTACHMENTS: u32 = 0x1941_A469;
+const EBML_ID_ATTACHED_FILE: u32 = 0x61A7;
+const EBML_ID_FILE_NAME: u32 = 0x466E;
+const EBML_ID_FILE_MIME: u32 = 0x4660;
+const EBML_ID_FILE_DATA: u32 = 0x465C;
+const EBML_ID_TAGS: u32 = 0x1254_C367;
+const EBML_ID_TAG: u32 = 0x7373;
+const EBML_ID_TARGETS: u32 = 0x63C0;
+const EBML_ID_TARGET_TYPE_VALUE: u32 = 0x68CA;
+const EBML_ID_SIMPLE_TAG: u32 = 0x67C8;
+const EBML_ID_TAG_NAME: u32 = 0x45A3;
+const EBML_ID_TAG_STRING: u32 = 0x4487;
+
+#[derive(Default)]
+struct MatroskaParsedMeta {
+    info_title: Option<String>,
+    track_title: Option<String>,
+    album_title: Option<String>,
+    artist: Option<String>,
+    album_artist: Option<String>,
+    lyrics: Option<String>,
+    duration_sec: Option<f64>,
+    sample_rate: Option<u32>,
+    channels: Option<u16>,
+    bit_depth: Option<u16>,
+    best_cover: Option<(u8, Vec<u8>)>,
+}
+
+fn parse_matroska_metadata(stream: &mut AudioStream, meta: &mut TrackMetadata) {
+    let file_len = stream.len().unwrap_or(u64::MAX);
+    let mut hdr = [0u8; 64];
+    let Ok(n) = stream.read_range_at(0, &mut hdr) else {
+        return;
+    };
+    if n < 12 {
+        return;
+    }
+    let Some((ebml_id, ebml_size, ebml_hdr_len)) = read_ebml_elem_header(&hdr[..n]) else {
+        return;
+    };
+    if ebml_id != EBML_ID_HEADER {
+        return;
+    }
+    let Some(ebml_data_len) = ebml_size else {
+        return;
+    };
+    let seg_offset = ebml_hdr_len as u64 + ebml_data_len;
+
+    let mut seg_hdr = [0u8; 24];
+    let Ok(sn) = stream.read_range_at(seg_offset, &mut seg_hdr) else {
+        return;
+    };
+    let Some((seg_id, seg_size, seg_hdr_len)) = read_ebml_elem_header(&seg_hdr[..sn]) else {
+        return;
+    };
+    if seg_id != EBML_ID_SEGMENT {
+        return;
+    }
+    let seg_data_start = seg_offset + seg_hdr_len as u64;
+    let seg_end = seg_size
+        .and_then(|s| seg_data_start.checked_add(s))
+        .unwrap_or(file_len)
+        .min(file_len);
+
+    let mut parsed = MatroskaParsedMeta::default();
+    let mut visited = BTreeSet::<u64>::new();
+    let mut seek_targets: Vec<(u32, u64)> = Vec::new();
+
+    // 1. Walk top-level Segment children sequentially until the first Cluster (or 64 elements)
+    let mut pos = seg_data_start;
+    for _ in 0..64 {
+        if pos + 4 >= seg_end {
+            break;
+        }
+        let mut eh = [0u8; 16];
+        let Ok(en) = stream.read_range_at(pos, &mut eh) else {
+            break;
+        };
+        let Some((id, size_opt, hlen)) = read_ebml_elem_header(&eh[..en]) else {
+            break;
+        };
+        if id == EBML_ID_CLUSTER {
+            // Stop sequential walk at audio Clusters; rely on SeekHead for trailing Tags/Attachments.
+            break;
+        }
+        let Some(size) = size_opt else {
+            break;
+        };
+        let data_pos = pos + hlen as u64;
+        let next_pos = data_pos.saturating_add(size);
+        if next_pos > seg_end {
+            break;
+        }
+        if visited.insert(pos) {
+            handle_matroska_top_level(
+                stream,
+                id,
+                data_pos,
+                size,
+                seg_data_start,
+                &mut seek_targets,
+                &mut parsed,
+            );
+        }
+        pos = next_pos;
+    }
+
+    // 2. Follow SeekHead pointers (e.g., Attachments/Tags placed at the end of a 200 MiB .mka)
+    let mut idx = 0usize;
+    while idx < seek_targets.len() && idx < 32 {
+        let (target_id, target_pos) = seek_targets[idx];
+        idx += 1;
+        if !matches!(
+            target_id,
+            EBML_ID_SEEK_HEAD | EBML_ID_INFO | EBML_ID_TRACKS | EBML_ID_TAGS | EBML_ID_ATTACHMENTS
+        ) {
+            continue;
+        }
+        if target_pos + 4 >= seg_end || !visited.insert(target_pos) {
+            continue;
+        }
+        let mut eh = [0u8; 16];
+        let Ok(en) = stream.read_range_at(target_pos, &mut eh) else {
+            continue;
+        };
+        let Some((id, Some(size), hlen)) = read_ebml_elem_header(&eh[..en]) else {
+            continue;
+        };
+        if id != target_id {
+            continue;
+        }
+        let data_pos = target_pos + hlen as u64;
+        if data_pos.saturating_add(size) > seg_end {
+            continue;
+        }
+        handle_matroska_top_level(
+            stream,
+            id,
+            data_pos,
+            size,
+            seg_data_start,
+            &mut seek_targets,
+            &mut parsed,
+        );
+    }
+
+    // 3. Apply extracted fields to TrackMetadata
+    if meta.title.is_none() {
+        meta.title = parsed.track_title.or(parsed.info_title);
+    }
+    if meta.artist.is_none() {
+        meta.artist = parsed.artist.or(parsed.album_artist);
+    }
+    if meta.album.is_none() {
+        meta.album = parsed.album_title;
+    }
+    if meta.lyrics.is_none() {
+        if let Some(lyrics) = parsed.lyrics {
+            meta.lyrics_synced = looks_like_synced_lrc(&lyrics);
+            meta.lyrics = Some(lyrics);
+        }
+    }
+    if let Some(dur) = parsed.duration_sec {
+        if dur.is_finite() && dur > 0.0 && dur < 86_400.0 {
+            meta.duration_sec = Some(dur);
+        }
+    }
+    if let Some(sr) = parsed.sample_rate.filter(|&sr| sr >= 8_000) {
+        meta.sample_rate = sr;
+    }
+    if let Some(ch) = parsed.channels.filter(|&c| c > 0) {
+        meta.channels = ch;
+    }
+    if let Some(bits) = parsed.bit_depth.filter(|&b| b > 0) {
+        meta.bit_depth = bits;
+    }
+    if meta.cover_data_url.is_none() {
+        if let Some((_, cover_bytes)) = parsed.best_cover {
+            if let Some((cover_url, thumb_url)) = build_cover_data_urls(&cover_bytes) {
+                meta.cover_data_url = Some(cover_url);
+                meta.cover_thumb_data_url = Some(thumb_url);
+            }
+        }
+    }
+}
+
+fn handle_matroska_top_level(
+    stream: &mut AudioStream,
+    id: u32,
+    data_pos: u64,
+    size: u64,
+    seg_data_start: u64,
+    seek_targets: &mut Vec<(u32, u64)>,
+    parsed: &mut MatroskaParsedMeta,
+) {
+    let cap = if id == EBML_ID_ATTACHMENTS {
+        MAX_MATROSKA_ATTACHMENTS_BYTES
+    } else {
+        MAX_MATROSKA_META_ELEM_BYTES
+    };
+    if size == 0 || size as usize > cap {
+        return;
+    }
+    let mut buf = vec![0u8; size as usize];
+    let Ok(n) = stream.read_range_at(data_pos, &mut buf) else {
+        return;
+    };
+    let data = &buf[..n];
+    match id {
+        EBML_ID_SEEK_HEAD => parse_mkv_seek_head(data, seg_data_start, seek_targets),
+        EBML_ID_INFO => parse_mkv_info(data, parsed),
+        EBML_ID_TRACKS => parse_mkv_tracks(data, parsed),
+        EBML_ID_TAGS => parse_mkv_tags(data, parsed),
+        EBML_ID_ATTACHMENTS => parse_mkv_attachments(data, parsed),
+        _ => {}
+    }
+}
+
+fn parse_mkv_seek_head(data: &[u8], seg_data_start: u64, out: &mut Vec<(u32, u64)>) {
+    for (id, body) in iter_ebml_children(data) {
+        if id != EBML_ID_SEEK {
+            continue;
+        }
+        let mut seek_id: Option<u32> = None;
+        let mut seek_pos: Option<u64> = None;
+        for (cid, cbody) in iter_ebml_children(body) {
+            match cid {
+                EBML_ID_SEEK_ID => seek_id = read_be_u32_var(cbody),
+                EBML_ID_SEEK_POSITION => seek_pos = read_be_u64_var(cbody),
+                _ => {}
+            }
+        }
+        if let (Some(sid), Some(spos)) = (seek_id, seek_pos) {
+            if let Some(abs) = seg_data_start.checked_add(spos) {
+                out.push((sid, abs));
+            }
+        }
+    }
+}
+
+fn parse_mkv_info(data: &[u8], parsed: &mut MatroskaParsedMeta) {
+    let mut timestamp_scale: u64 = 1_000_000;
+    let mut raw_duration: Option<f64> = None;
+    for (id, body) in iter_ebml_children(data) {
+        match id {
+            EBML_ID_TIMESTAMP_SCALE => {
+                if let Some(v) = read_be_u64_var(body).filter(|&v| v > 0) {
+                    timestamp_scale = v;
+                }
+            }
+            EBML_ID_DURATION => raw_duration = read_be_float(body),
+            EBML_ID_TITLE => {
+                let s = String::from_utf8_lossy(body).trim().to_string();
+                if !s.is_empty() && parsed.info_title.is_none() {
+                    parsed.info_title = Some(s);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(dur) = raw_duration {
+        let secs = dur * (timestamp_scale as f64) / 1_000_000_000.0;
+        if secs.is_finite() && secs > 0.0 {
+            parsed.duration_sec = Some(secs);
+        }
+    }
+}
+
+fn parse_mkv_tracks(data: &[u8], parsed: &mut MatroskaParsedMeta) {
+    for (id, body) in iter_ebml_children(data) {
+        if id != EBML_ID_TRACK_ENTRY {
+            continue;
+        }
+        for (cid, cbody) in iter_ebml_children(body) {
+            if cid != EBML_ID_AUDIO {
+                continue;
+            }
+            for (aid, abody) in iter_ebml_children(cbody) {
+                match aid {
+                    EBML_ID_SAMPLING_FREQ => {
+                        if let Some(sr) = read_be_float(abody) {
+                            let hz = sr.round() as u32;
+                            if (8_000..=768_000).contains(&hz) && parsed.sample_rate.is_none() {
+                                parsed.sample_rate = Some(hz);
+                            }
+                        }
+                    }
+                    EBML_ID_CHANNELS => {
+                        if let Some(ch) = read_be_u64_var(abody) {
+                            if (1..=32).contains(&ch) && parsed.channels.is_none() {
+                                parsed.channels = Some(ch as u16);
+                            }
+                        }
+                    }
+                    EBML_ID_BIT_DEPTH => {
+                        if let Some(bits) = read_be_u64_var(abody) {
+                            if (8..=64).contains(&bits) && parsed.bit_depth.is_none() {
+                                parsed.bit_depth = Some(bits as u16);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn parse_mkv_tags(data: &[u8], parsed: &mut MatroskaParsedMeta) {
+    for (id, body) in iter_ebml_children(data) {
+        if id != EBML_ID_TAG {
+            continue;
+        }
+        let mut target_type: Option<u64> = None;
+        let mut simple_tags: Vec<(String, String)> = Vec::new();
+        for (cid, cbody) in iter_ebml_children(body) {
+            match cid {
+                EBML_ID_TARGETS => {
+                    for (tid, tbody) in iter_ebml_children(cbody) {
+                        if tid == EBML_ID_TARGET_TYPE_VALUE {
+                            target_type = read_be_u64_var(tbody);
+                        }
+                    }
+                }
+                EBML_ID_SIMPLE_TAG => {
+                    let mut name: Option<String> = None;
+                    let mut value: Option<String> = None;
+                    for (sid, sbody) in iter_ebml_children(cbody) {
+                        match sid {
+                            EBML_ID_TAG_NAME => {
+                                name = Some(String::from_utf8_lossy(sbody).trim().to_ascii_uppercase());
+                            }
+                            EBML_ID_TAG_STRING => {
+                                let s = String::from_utf8_lossy(sbody).trim().to_string();
+                                if !s.is_empty() {
+                                    value = Some(s);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let (Some(k), Some(v)) = (name, value) {
+                        simple_tags.push((k, v));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let is_album_scope = target_type == Some(50);
+        for (k, v) in simple_tags {
+            match k.as_str() {
+                "TITLE" => {
+                    if is_album_scope {
+                        if parsed.album_title.is_none() {
+                            parsed.album_title = Some(v);
+                        }
+                    } else if parsed.track_title.is_none() {
+                        parsed.track_title = Some(v);
+                    }
+                }
+                "ALBUM" => {
+                    if parsed.album_title.is_none() {
+                        parsed.album_title = Some(v);
+                    }
+                }
+                "ARTIST" | "PERFORMER" => {
+                    if is_album_scope {
+                        if parsed.album_artist.is_none() {
+                            parsed.album_artist = Some(v);
+                        }
+                    } else if parsed.artist.is_none() {
+                        parsed.artist = Some(v);
+                    }
+                }
+                "ALBUM_ARTIST" => {
+                    if parsed.album_artist.is_none() {
+                        parsed.album_artist = Some(v);
+                    }
+                }
+                "LYRICS" => {
+                    if parsed.lyrics.is_none() {
+                        parsed.lyrics = Some(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn parse_mkv_attachments(data: &[u8], parsed: &mut MatroskaParsedMeta) {
+    for (id, body) in iter_ebml_children(data) {
+        if id != EBML_ID_ATTACHED_FILE {
+            continue;
+        }
+        let mut file_name = String::new();
+        let mut mime = String::new();
+        let mut file_data: Option<&[u8]> = None;
+        for (cid, cbody) in iter_ebml_children(body) {
+            match cid {
+                EBML_ID_FILE_NAME => file_name = String::from_utf8_lossy(cbody).trim().to_ascii_lowercase(),
+                EBML_ID_FILE_MIME => mime = String::from_utf8_lossy(cbody).trim().to_ascii_lowercase(),
+                EBML_ID_FILE_DATA => file_data = Some(cbody),
+                _ => {}
+            }
+        }
+        let Some(bytes) = file_data else {
+            continue;
+        };
+        if bytes.is_empty() || bytes.len() as u64 > MAX_FOLDER_COVER_BYTES {
+            continue;
+        }
+        let is_image = mime.starts_with("image/")
+            || file_name.ends_with(".jpg")
+            || file_name.ends_with(".jpeg")
+            || file_name.ends_with(".png")
+            || file_name.ends_with(".webp")
+            || detect_image_mime(bytes).is_some();
+        if !is_image {
+            continue;
+        }
+        let priority = if file_name.contains("cover") || file_name.contains("front") {
+            3u8
+        } else if file_name.contains("folder") || file_name.contains("album") {
+            2u8
+        } else {
+            1u8
+        };
+        if parsed.best_cover.as_ref().map_or(true, |(p, _)| priority > *p) {
+            parsed.best_cover = Some((priority, bytes.to_vec()));
+        }
+    }
+}
+
+fn iter_ebml_children(data: &[u8]) -> Vec<(u32, &[u8])> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let Some((id, Some(size), hlen)) = read_ebml_elem_header(&data[pos..]) else {
+            break;
+        };
+        let start = pos + hlen;
+        let end = start.saturating_add(size as usize);
+        if end > data.len() {
+            break;
+        }
+        out.push((id, &data[start..end]));
+        pos = end;
+    }
+    out
+}
+
+fn read_ebml_elem_header(data: &[u8]) -> Option<(u32, Option<u64>, usize)> {
+    let (id, id_len) = read_ebml_id(data)?;
+    let (size, size_len) = read_ebml_size(&data[id_len..])?;
+    Some((id, size, id_len + size_len))
+}
+
+fn read_ebml_id(data: &[u8]) -> Option<(u32, usize)> {
+    let first = *data.first()?;
+    if first == 0 {
+        return None;
+    }
+    let len = (first.leading_zeros() as usize) + 1;
+    if len > 4 || len > data.len() {
+        return None;
+    }
+    let mut val = 0u32;
+    for &b in &data[..len] {
+        val = (val << 8) | b as u32;
+    }
+    Some((val, len))
+}
+
+fn read_ebml_size(data: &[u8]) -> Option<(Option<u64>, usize)> {
+    let first = *data.first()?;
+    if first == 0 {
+        return None;
+    }
+    let len = (first.leading_zeros() as usize) + 1;
+    if len > 8 || len > data.len() {
+        return None;
+    }
+    let mask = if len == 8 { 0u8 } else { (1u8 << (8 - len)) - 1 };
+    let mut val = (first & mask) as u64;
+    for &b in &data[1..len] {
+        val = (val << 8) | b as u64;
+    }
+    let unknown_sentinel = (1u64 << (7 * len)) - 1;
+    if val == unknown_sentinel {
+        Some((None, len))
+    } else {
+        Some((Some(val), len))
+    }
+}
+
+fn read_be_u32_var(data: &[u8]) -> Option<u32> {
+    if data.is_empty() || data.len() > 4 {
+        return None;
+    }
+    let mut v = 0u32;
+    for &b in data {
+        v = (v << 8) | b as u32;
+    }
+    Some(v)
+}
+
+fn read_be_u64_var(data: &[u8]) -> Option<u64> {
+    if data.is_empty() || data.len() > 8 {
+        return None;
+    }
+    let mut v = 0u64;
+    for &b in data {
+        v = (v << 8) | b as u64;
+    }
+    Some(v)
+}
+
+fn read_be_float(data: &[u8]) -> Option<f64> {
+    match data.len() {
+        4 => Some(f32::from_be_bytes(data.try_into().ok()?) as f64),
+        8 => Some(f64::from_be_bytes(data.try_into().ok()?)),
+        _ => None,
+    }
 }
 
 /// Checks for sidecar `.lrc` (preferred, synced) or `.txt` lyrics next to a
@@ -846,18 +1495,221 @@ mod tests {
         assert!(wav_meta.duration_sec.is_some());
         let _ = fs::remove_file(&wav_path);
 
-        // 2. Raw 96 kHz Dolby TrueHD Atmos (.thd)
-        let thd_bytes = [0x00, 0x10, 0x00, 0x00, 0xF8, 0x72, 0x6F, 0xBA, 0x10, 0x00, 0x00, 0x00];
-        let thd_path = std::env::temp_dir().join(format!(
-            "void-meta-truehd-{}.thd",
+        // 2. Raw 48 kHz Dolby TrueHD Atmos (.thd) -> DOLBY ATMOS LOSSLESS
+        let thd_48k = [0x00, 0x10, 0x00, 0x00, 0xF8, 0x72, 0x6F, 0xBA, 0x00, 0x00, 0x00, 0x00];
+        let thd_48k_path = std::env::temp_dir().join(format!(
+            "void-meta-truehd48-{}.thd",
             std::process::id()
         ));
-        fs::write(&thd_path, &thd_bytes).unwrap();
-        let thd_meta = probe_metadata(thd_path.to_str().unwrap(), HashMap::new()).unwrap();
-        assert_eq!(thd_meta.codec_badge, "DOLBY ATMOS LOSSLESS");
-        assert_eq!(thd_meta.sample_rate, 96_000);
-        assert_eq!(thd_meta.bit_depth, 24);
-        let _ = fs::remove_file(&thd_path);
+        fs::write(&thd_48k_path, &thd_48k).unwrap();
+        let thd_48k_meta = probe_metadata(thd_48k_path.to_str().unwrap(), HashMap::new()).unwrap();
+        assert_eq!(thd_48k_meta.codec_badge, "DOLBY ATMOS LOSSLESS");
+        assert_eq!(thd_48k_meta.sample_rate, 48_000);
+        assert_eq!(thd_48k_meta.bit_depth, 24);
+        let _ = fs::remove_file(&thd_48k_path);
+
+        // 3. Raw 96 kHz Dolby TrueHD Atmos (.thd) -> DOLBY ATMOS HI-RES
+        let thd_96k = [0x00, 0x10, 0x00, 0x00, 0xF8, 0x72, 0x6F, 0xBA, 0x10, 0x00, 0x00, 0x00];
+        let thd_96k_path = std::env::temp_dir().join(format!(
+            "void-meta-truehd96-{}.thd",
+            std::process::id()
+        ));
+        fs::write(&thd_96k_path, &thd_96k).unwrap();
+        let thd_96k_meta = probe_metadata(thd_96k_path.to_str().unwrap(), HashMap::new()).unwrap();
+        assert_eq!(thd_96k_meta.codec_badge, "DOLBY ATMOS HI-RES");
+        assert_eq!(thd_96k_meta.sample_rate, 96_000);
+        assert_eq!(thd_96k_meta.bit_depth, 24);
+        let _ = fs::remove_file(&thd_96k_path);
+    }
+
+    #[test]
+    fn extracts_matroska_tags_duration_and_embedded_cover_art() {
+        // Build a synthetic Blu-ray TrueHD 96 kHz .mka with SeekHead pointing to trailing
+        // Tags + Attachments (cover.jpg) placed after a dummy Cluster.
+        let img = image::RgbImage::from_pixel(4, 4, image::Rgb([30, 140, 220]));
+        let mut jpeg = Cursor::new(Vec::new());
+        img.write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
+        let jpeg_bytes = jpeg.into_inner();
+
+        let ebml_header = ebml_elem(EBML_ID_HEADER, &ebml_elem(0x4282, b"matroska"));
+
+        let mut info_body = Vec::new();
+        info_body.extend_from_slice(&ebml_elem(EBML_ID_TIMESTAMP_SCALE, &1_000_000u32.to_be_bytes()));
+        info_body.extend_from_slice(&ebml_elem(EBML_ID_DURATION, &259_500.0f64.to_be_bytes()));
+        let info_elem = ebml_elem(EBML_ID_INFO, &info_body);
+
+        let mut audio_body = Vec::new();
+        audio_body.extend_from_slice(&ebml_elem(EBML_ID_SAMPLING_FREQ, &96_000.0f32.to_be_bytes()));
+        audio_body.extend_from_slice(&ebml_elem(EBML_ID_CHANNELS, &[8u8]));
+        audio_body.extend_from_slice(&ebml_elem(EBML_ID_BIT_DEPTH, &[24u8]));
+        let mut track_entry = Vec::new();
+        track_entry.extend_from_slice(&ebml_elem(0x86, b"A_TRUEHD"));
+        track_entry.extend_from_slice(&ebml_elem(EBML_ID_AUDIO, &audio_body));
+        let tracks_elem = ebml_elem(EBML_ID_TRACKS, &ebml_elem(EBML_ID_TRACK_ENTRY, &track_entry));
+
+        let cluster_elem = ebml_elem(EBML_ID_CLUSTER, &[0u8; 64]);
+
+        let make_simple_tag = |k: &str, v: &str| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&ebml_elem(EBML_ID_TAG_NAME, k.as_bytes()));
+            b.extend_from_slice(&ebml_elem(EBML_ID_TAG_STRING, v.as_bytes()));
+            ebml_elem(EBML_ID_SIMPLE_TAG, &b)
+        };
+        let mut track_tag = Vec::new();
+        track_tag.extend_from_slice(&ebml_elem(
+            EBML_ID_TARGETS,
+            &ebml_elem(EBML_ID_TARGET_TYPE_VALUE, &[30u8]),
+        ));
+        track_tag.extend_from_slice(&make_simple_tag("TITLE", "Come Together"));
+        track_tag.extend_from_slice(&make_simple_tag("ARTIST", "The Beatles"));
+        track_tag.extend_from_slice(&make_simple_tag("ALBUM", "Abbey Road"));
+        let tags_elem = ebml_elem(EBML_ID_TAGS, &ebml_elem(EBML_ID_TAG, &track_tag));
+
+        let mut att_file = Vec::new();
+        att_file.extend_from_slice(&ebml_elem(EBML_ID_FILE_NAME, b"cover.jpg"));
+        att_file.extend_from_slice(&ebml_elem(EBML_ID_FILE_MIME, b"image/jpeg"));
+        att_file.extend_from_slice(&ebml_elem(EBML_ID_FILE_DATA, &jpeg_bytes));
+        let attachments_elem = ebml_elem(EBML_ID_ATTACHMENTS, &ebml_elem(EBML_ID_ATTACHED_FILE, &att_file));
+
+        // Build SeekHead with exact offsets relative to Segment data start (two-pass length)
+        let build_seek_head = |tags_pos: u64, att_pos: u64| {
+            let make_seek = |id: u32, pos: u64| {
+                let mut s = Vec::new();
+                s.extend_from_slice(&ebml_elem(EBML_ID_SEEK_ID, &id.to_be_bytes()));
+                s.extend_from_slice(&ebml_elem(EBML_ID_SEEK_POSITION, &(pos as u32).to_be_bytes()));
+                ebml_elem(EBML_ID_SEEK, &s)
+            };
+            let mut sh = Vec::new();
+            sh.extend_from_slice(&make_seek(EBML_ID_TAGS, tags_pos));
+            sh.extend_from_slice(&make_seek(EBML_ID_ATTACHMENTS, att_pos));
+            ebml_elem(EBML_ID_SEEK_HEAD, &sh)
+        };
+        let sh_len = build_seek_head(0, 0).len() as u64;
+        let tags_pos = sh_len + info_elem.len() as u64 + tracks_elem.len() as u64 + cluster_elem.len() as u64;
+        let att_pos = tags_pos + tags_elem.len() as u64;
+        let seek_head_elem = build_seek_head(tags_pos, att_pos);
+
+        let mut seg_body = Vec::new();
+        seg_body.extend_from_slice(&seek_head_elem);
+        seg_body.extend_from_slice(&info_elem);
+        seg_body.extend_from_slice(&tracks_elem);
+        seg_body.extend_from_slice(&cluster_elem);
+        seg_body.extend_from_slice(&tags_elem);
+        seg_body.extend_from_slice(&attachments_elem);
+        let seg_elem = ebml_elem(EBML_ID_SEGMENT, &seg_body);
+
+        let mut mka = Vec::new();
+        mka.extend_from_slice(&ebml_header);
+        mka.extend_from_slice(&seg_elem);
+
+        let mka_path = std::env::temp_dir().join(format!(
+            "void-meta-atmos-{}.mka",
+            std::process::id()
+        ));
+        fs::write(&mka_path, &mka).unwrap();
+        let meta = probe_metadata(mka_path.to_str().unwrap(), HashMap::new()).unwrap();
+        let _ = fs::remove_file(&mka_path);
+
+        assert_eq!(meta.codec_badge, "DOLBY ATMOS HI-RES");
+        assert_eq!(meta.sample_rate, 96_000);
+        assert_eq!(meta.bit_depth, 24);
+        assert_eq!(meta.channels, 8);
+        assert_eq!(meta.title.as_deref(), Some("Come Together"));
+        assert_eq!(meta.artist.as_deref(), Some("The Beatles"));
+        assert_eq!(meta.album.as_deref(), Some("Abbey Road"));
+        let dur = meta.duration_sec.expect("Matroska duration");
+        assert!((dur - 259.5).abs() < 0.01, "unexpected duration {dur}");
+        assert!(meta
+            .cover_data_url
+            .as_deref()
+            .is_some_and(|u| u.starts_with("data:image/jpeg;base64,")));
+        assert!(meta
+            .cover_thumb_data_url
+            .as_deref()
+            .is_some_and(|u| u.starts_with("data:image/jpeg;base64,")));
+    }
+
+    #[test]
+    fn loads_same_folder_and_artwork_subfolder_cover_fallback() {
+        let root = std::env::temp_dir().join(format!(
+            "void-folder-cover-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("Artwork")).unwrap();
+
+        let track = root.join("01 - Come Together.mka");
+        fs::write(&track, b"dummy").unwrap();
+
+        let make_jpeg = |rgb: [u8; 3]| {
+            let img = image::RgbImage::from_pixel(4, 4, image::Rgb(rgb));
+            let mut buf = Cursor::new(Vec::new());
+            img.write_to(&mut buf, image::ImageFormat::Jpeg).unwrap();
+            buf.into_inner()
+        };
+
+        let generic_cover = root.join("1969 - The Beatles - Abbey Road.jpg");
+        let preferred_cover = root.join("cover.jpg");
+        let artwork_cover = root.join("Artwork").join("front.jpg");
+        fs::write(&generic_cover, make_jpeg([10, 20, 30])).unwrap();
+        fs::write(&preferred_cover, make_jpeg([200, 100, 50])).unwrap();
+        fs::write(&artwork_cover, make_jpeg([80, 180, 90])).unwrap();
+
+        // 1. Prefers cover.jpg over generic image in the same folder
+        assert_eq!(find_cover_image_in_dir(&root), Some(preferred_cover.clone()));
+        let mut meta = TrackMetadata::default();
+        maybe_load_folder_cover(Some(&track), &mut meta);
+        assert!(meta
+            .cover_data_url
+            .as_deref()
+            .is_some_and(|u| u.starts_with("data:image/jpeg;base64,")));
+
+        // 2. Falls back to generic folder image when cover.jpg is absent
+        fs::remove_file(&preferred_cover).unwrap();
+        assert_eq!(find_cover_image_in_dir(&root), Some(generic_cover.clone()));
+
+        // 3. Falls back to Artwork/ subfolder when parent folder has no images
+        fs::remove_file(&generic_cover).unwrap();
+        assert_eq!(find_cover_image_in_dir(&root), None);
+        assert_eq!(find_cover_in_artwork_subdirs(&root), Some(artwork_cover));
+        let mut meta_sub = TrackMetadata::default();
+        maybe_load_folder_cover(Some(&track), &mut meta_sub);
+        assert!(meta_sub
+            .cover_data_url
+            .as_deref()
+            .is_some_and(|u| u.starts_with("data:image/jpeg;base64,")));
+
+        // 4. Never overwrites existing embedded cover art
+        let mut meta_embedded = TrackMetadata {
+            cover_data_url: Some("data:image/jpeg;base64,EMBEDDED".to_string()),
+            ..Default::default()
+        };
+        maybe_load_folder_cover(Some(&track), &mut meta_embedded);
+        assert_eq!(
+            meta_embedded.cover_data_url.as_deref(),
+            Some("data:image/jpeg;base64,EMBEDDED")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn ebml_elem(id: u32, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let id_bytes = id.to_be_bytes();
+        let first_nz = id_bytes.iter().position(|&b| b != 0).unwrap_or(3);
+        out.extend_from_slice(&id_bytes[first_nz..]);
+        let len = payload.len() as u64;
+        if len < 0x7F {
+            out.push((0x80 | len) as u8);
+        } else if len < 0x3FFF {
+            let v = 0x4000 | len;
+            out.extend_from_slice(&(v as u16).to_be_bytes());
+        } else {
+            let v = 0x1000_0000 | len;
+            out.extend_from_slice(&(v as u32).to_be_bytes());
+        }
+        out.extend_from_slice(payload);
+        out
     }
 
     fn encode_syncsafe(v: u32) -> [u8; 4] {

@@ -116,13 +116,8 @@ impl ActiveDecoder {
             } else {
                 None
             };
-            let codec_badge = match (atmos_kind, meta.has_objects) {
-                (AtmosContainerKind::TrueHd, true) => "DOLBY ATMOS LOSSLESS",
-                (AtmosContainerKind::TrueHd, false) => "DOLBY TRUEHD",
-                (AtmosContainerKind::Eac3, true) => "DOLBY ATMOS",
-                (AtmosContainerKind::Eac3, false) => "E-AC-3",
-            }
-            .to_string();
+            let codec_badge =
+                atmos_codec_badge(atmos_kind, meta.sample_rate, meta.has_objects).to_string();
             let info = DecodedTrackInfo {
                 codec_badge,
                 sample_rate: meta.sample_rate,
@@ -191,6 +186,24 @@ pub(crate) enum AtmosContainerKind {
     Eac3,
     /// Lossless Dolby Atmos / TrueHD / MLP (.thd, .mlp, Matroska A_TRUEHD, MP4 mlpa)
     TrueHd,
+}
+
+/// Classifies Dolby Atmos badge matching VANTA's UI tiers:
+/// - TrueHD Atmos > 48 kHz (e.g., 96/192 kHz) -> `"DOLBY ATMOS HI-RES"`
+/// - TrueHD Atmos <= 48 kHz (e.g., 48 kHz) -> `"DOLBY ATMOS LOSSLESS"`
+/// - Streaming E-AC-3 JOC Atmos -> `"DOLBY ATMOS"`
+pub(crate) fn atmos_codec_badge(
+    kind: AtmosContainerKind,
+    sample_rate: u32,
+    has_objects: bool,
+) -> &'static str {
+    match (kind, has_objects) {
+        (AtmosContainerKind::TrueHd, true) if sample_rate > 48_000 => "DOLBY ATMOS HI-RES",
+        (AtmosContainerKind::TrueHd, true) => "DOLBY ATMOS LOSSLESS",
+        (AtmosContainerKind::TrueHd, false) => "DOLBY TRUEHD",
+        (AtmosContainerKind::Eac3, true) => "DOLBY ATMOS",
+        (AtmosContainerKind::Eac3, false) => "E-AC-3",
+    }
 }
 
 /// Detects Dolby Atmos / E-AC-3 JOC / Lossless TrueHD streams without false-positiving
@@ -963,6 +976,24 @@ mod tests {
         let mut mkv_opus = vec![0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81];
         mkv_opus.extend_from_slice(b"...matroska...A_OPUS...");
         assert_eq!(detect_atmos_in_bytes(&mkv_opus, None, "podcast.mkv"), None);
+
+        // Badge tier classification: TrueHD 48 kHz vs 96 kHz/192 kHz vs E-AC-3
+        assert_eq!(
+            atmos_codec_badge(AtmosContainerKind::TrueHd, 48_000, true),
+            "DOLBY ATMOS LOSSLESS"
+        );
+        assert_eq!(
+            atmos_codec_badge(AtmosContainerKind::TrueHd, 96_000, true),
+            "DOLBY ATMOS HI-RES"
+        );
+        assert_eq!(
+            atmos_codec_badge(AtmosContainerKind::TrueHd, 192_000, true),
+            "DOLBY ATMOS HI-RES"
+        );
+        assert_eq!(
+            atmos_codec_badge(AtmosContainerKind::Eac3, 48_000, true),
+            "DOLBY ATMOS"
+        );
     }
 
     #[test]
