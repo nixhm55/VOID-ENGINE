@@ -6,6 +6,7 @@ pub(crate) mod native_atmos;
 pub(crate) mod output;
 pub(crate) mod sidecar;
 pub(crate) mod spatial_brir;
+pub(crate) mod storage;
 pub(crate) mod stream;
 
 use self::{
@@ -29,7 +30,7 @@ use serde::Serialize;
 use std::{
     collections::HashMap,
     sync::{
-        atomic::Ordering,
+        atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
         Arc, Mutex, OnceLock,
     },
@@ -43,12 +44,35 @@ const TELEMETRY_INTERVAL: Duration = Duration::from_millis(150);
 const DEVICE_POLL_INTERVAL: Duration = Duration::from_millis(1500);
 const DECODE_CHUNK_FRAMES: usize = 2048;
 
+fn load_initial_atmos_prefs() -> (AtmosEnginePreference, AtmosSpatialProfile) {
+    let native_supported = detect_native_atmos_support();
+    let persisted = storage::load_audio_prefs();
+    let engine = persisted
+        .atmos_engine
+        .as_deref()
+        .map(|raw| sanitize_atmos_engine_preference(AtmosEnginePreference::from_str(raw), native_supported))
+        .unwrap_or(if native_supported {
+            AtmosEnginePreference::Native
+        } else {
+            AtmosEnginePreference::Vanta
+        });
+    let profile = persisted
+        .atmos_profile
+        .as_deref()
+        .map(AtmosSpatialProfile::from_str)
+        .unwrap_or(AtmosSpatialProfile::Studio);
+    (engine, profile)
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct EngineSnapshot {
     pub(crate) state: &'static str,
+    pub(crate) loading: bool,
     pub(crate) source: Option<String>,
+    pub(crate) track_path: Option<String>,
     pub(crate) track_id: Option<String>,
+    pub(crate) track_generation: u64,
     pub(crate) position: f64,
     pub(crate) position_sec: f64,
     pub(crate) duration: Option<f64>,
@@ -81,10 +105,14 @@ pub(crate) struct EngineSnapshot {
 impl Default for EngineSnapshot {
     fn default() -> Self {
         let native_supported = detect_native_atmos_support();
+        let (atmos_engine, atmos_profile) = load_initial_atmos_prefs();
         Self {
             state: "idle",
+            loading: false,
             source: None,
+            track_path: None,
             track_id: None,
+            track_generation: 0,
             position: 0.0,
             position_sec: 0.0,
             duration: None,
@@ -96,8 +124,8 @@ impl Default for EngineSnapshot {
             bit_perfect: false,
             exclusive_mode: false,
             atmos_mode: "binaural",
-            atmos_engine: if native_supported { "native" } else { "vanta" },
-            atmos_profile: AtmosSpatialProfile::Studio.as_str(),
+            atmos_engine: atmos_engine.as_str(),
+            atmos_profile: atmos_profile.as_str(),
             active_atmos_engine: None,
             output_device: None,
             output_device_type: None,
@@ -124,6 +152,7 @@ pub(crate) enum EngineCommand {
         headers: HashMap<String, String>,
         start_sec: f64,
         proxy: EventLoopProxy<UserEvent>,
+        track_generation: u64,
     },
     Pause,
     Resume,
@@ -147,6 +176,7 @@ pub(crate) enum EngineCommand {
 pub(crate) struct AudioEngine {
     tx: Mutex<Option<Sender<EngineCommand>>>,
     snapshot: Arc<Mutex<EngineSnapshot>>,
+    latest_track_gen: Arc<AtomicU64>,
 }
 
 static ENGINE: OnceLock<AudioEngine> = OnceLock::new();
@@ -156,10 +186,21 @@ impl AudioEngine {
         ENGINE.get_or_init(|| Self {
             tx: Mutex::new(None),
             snapshot: Arc::new(Mutex::new(EngineSnapshot::default())),
+            latest_track_gen: Arc::new(AtomicU64::new(0)),
         })
     }
 
-    pub(crate) fn send(&self, cmd: EngineCommand) -> Result<(), String> {
+    pub(crate) fn send(&self, mut cmd: EngineCommand) -> Result<(), String> {
+        match &mut cmd {
+            EngineCommand::Play { track_generation, .. } => {
+                *track_generation = self.latest_track_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            }
+            EngineCommand::Stop => {
+                self.latest_track_gen.fetch_add(1, Ordering::SeqCst);
+            }
+            _ => {}
+        }
+
         let mut guard = self
             .tx
             .lock()
@@ -170,9 +211,10 @@ impl AudioEngine {
             }
             let (tx, rx) = mpsc::channel();
             let snapshot = Arc::clone(&self.snapshot);
+            let latest_track_gen = Arc::clone(&self.latest_track_gen);
             std::thread::Builder::new()
                 .name("void-audio-decode".into())
-                .spawn(move || run_worker(rx, snapshot))
+                .spawn(move || run_worker(rx, snapshot, latest_track_gen))
                 .map_err(|e| format!("Failed to spawn audio worker: {e}"))?;
             *guard = Some(tx);
         }
@@ -223,6 +265,7 @@ struct WorkerState {
     resampler: StereoResampler,
     metrics: Arc<BufferMetrics>,
     playing: bool,
+    loading: bool,
     eof_reached: bool,
     volume: f32,
     bit_perfect: bool,
@@ -236,9 +279,40 @@ struct WorkerState {
     last_telemetry: Instant,
     last_device_check: Instant,
     seek_generation: u64,
+    track_generation: u64,
+    latest_track_gen: Arc<AtomicU64>,
     decode_buf: Vec<f32>,
     decode_buf_714: Vec<f32>,
     resample_buf: Vec<f32>,
+}
+
+#[inline]
+fn is_stale_track_generation(latest: &AtomicU64, gen: u64) -> bool {
+    gen != 0 && latest.load(Ordering::SeqCst) != gen
+}
+
+fn reset_snapshot_for_track_loading(
+    snapshot: &Arc<Mutex<EngineSnapshot>>,
+    source: &str,
+    track_id: Option<&str>,
+    track_generation: u64,
+    start_sec: f64,
+) {
+    if let Ok(mut snap) = snapshot.lock() {
+        snap.state = "loading";
+        snap.loading = true;
+        snap.source = Some(source.to_string());
+        snap.track_path = Some(source.to_string());
+        snap.track_id = track_id.map(ToOwned::to_owned);
+        snap.track_generation = track_generation;
+        snap.position = start_sec;
+        snap.position_sec = start_sec;
+        snap.duration = None;
+        snap.duration_sec = None;
+        snap.played_frames = 0;
+        snap.buffered_bytes = 0;
+        snap.total_bytes = 0;
+    }
 }
 
 fn current_position_sec(st: &WorkerState) -> f64 {
@@ -281,17 +355,22 @@ fn stop_active_playback(st: &mut WorkerState) {
         na.stop();
     }
     st.native_atmos_714 = None;
+    // Smooth 14 ms cosine fade-out -> 2 silent DMA buffers -> ringbuf clear BEFORE
+    // dropping CoreAudio/WASAPI/ALSA so rapid track switches never click or buzz.
+    if let Some(out) = &st.output {
+        out.fade_out_and_flush();
+    }
     if let Some(prev) = st.decoder.take() {
         prev.stop_if_atmos();
-    }
-    if let Some(out) = &st.output {
-        out.set_playing(false);
     }
     // Drop any previous output before opening a new stream so CoreAudio
     // Hog Mode is released cleanly prior to hardware sample-rate switching.
     st.output = None;
+    st.resampler.reset();
+    st.dsp.reset_states();
     st.active_atmos_engine = None;
     st.playing = false;
+    st.loading = false;
     st.eof_reached = false;
 }
 
@@ -384,6 +463,12 @@ fn try_open_native_atmos(
         return false;
     };
 
+    if is_stale_track_generation(&st.latest_track_gen, st.track_generation) {
+        player.stop();
+        st.loading = false;
+        return true;
+    }
+
     player.set_volume(st.volume);
     if start_sec > 0.0 {
         let _ = player.seek(start_sec);
@@ -422,8 +507,11 @@ fn try_open_native_atmos(
     };
 
     if let Ok(mut snap) = snapshot.lock() {
+        snap.loading = false;
         snap.source = st.source.clone();
+        snap.track_path = st.source.clone();
         snap.track_id = st.track_id.clone();
+        snap.track_generation = st.track_generation;
         snap.duration = duration_sec;
         snap.duration_sec = duration_sec;
         snap.codec_badge = Some(info.codec_badge.clone());
@@ -451,6 +539,7 @@ fn try_open_native_atmos(
     st.track_info = Some(info);
     st.last_atmos_kind = Some(AtmosContainerKind::Eac3);
     st.active_atmos_engine = Some(AtmosEnginePreference::Native);
+    st.loading = false;
     st.playing = should_play;
     st.last_telemetry = Instant::now();
     let state_label = if should_play { "playing" } else { "paused" };
@@ -468,15 +557,41 @@ fn open_track(
     headers: HashMap<String, String>,
     start_sec: f64,
     should_play: bool,
+    track_generation: u64,
 ) {
+    // If a newer Play/Stop already superseded this request while it sat in the channel,
+    // cancel immediately without tearing down or starting stale decoding.
+    if is_stale_track_generation(&st.latest_track_gen, track_generation) {
+        return;
+    }
+
     stop_active_playback(st);
     st.source = Some(source.clone());
     st.track_id = track_id.or_else(|| Some(source.clone()));
+    st.track_generation = track_generation;
+    st.track_info = None;
+    st.loading = true;
     st.last_headers = headers.clone();
     st.last_atmos_kind = None;
     st.metrics = Arc::new(BufferMetrics::default());
 
+    // Immediately reset UI position to start_sec (0.0 on track switch) and emit `loading`
+    // BEFORE any blocking demux / TrueHD DAMF decode runs.
+    reset_snapshot_for_track_loading(
+        snapshot,
+        &source,
+        st.track_id.as_deref(),
+        track_generation,
+        start_sec,
+    );
+    emit_state_change_at(st, "loading", start_sec);
+
     if try_open_native_atmos(st, snapshot, &source, start_sec, should_play) {
+        return;
+    }
+
+    if is_stale_track_generation(&st.latest_track_gen, track_generation) {
+        st.loading = false;
         return;
     }
 
@@ -499,6 +614,14 @@ fn open_track(
         want_native_714,
     ) {
         Ok((mut dec, info)) => {
+            // Discard decoded stream cleanly if the user already clicked another track
+            // while TrueHD/Symphonia was opening.
+            if is_stale_track_generation(&st.latest_track_gen, track_generation) {
+                dec.stop_if_atmos();
+                st.loading = false;
+                return;
+            }
+
             if start_sec > 0.0 {
                 let _ = dec.seek_sec(start_sec);
             }
@@ -539,10 +662,14 @@ fn open_track(
 
                     st.last_atmos_kind = atmos_kind;
                     st.active_atmos_engine = Some(AtmosEnginePreference::Native);
+                    st.loading = false;
 
                     if let Ok(mut snap) = snapshot.lock() {
+                        snap.loading = false;
                         snap.source = st.source.clone();
+                        snap.track_path = st.source.clone();
                         snap.track_id = st.track_id.clone();
+                        snap.track_generation = st.track_generation;
                         snap.duration = info.duration_sec;
                         snap.duration_sec = info.duration_sec;
                         snap.codec_badge = Some(info.codec_badge.clone());
@@ -586,6 +713,13 @@ fn open_track(
                 st.bit_perfect,
             ) {
                 Ok(out) => {
+                    if is_stale_track_generation(&st.latest_track_gen, track_generation) {
+                        out.fade_out_and_flush();
+                        dec.stop_if_atmos();
+                        st.loading = false;
+                        return;
+                    }
+
                     st.resampler
                         .configure(info.output_sample_rate, out.sample_rate);
                     st.dsp.set_sample_rate(out.sample_rate);
@@ -602,10 +736,14 @@ fn open_track(
                     };
                     st.last_atmos_kind = atmos_kind;
                     st.active_atmos_engine = active_engine;
+                    st.loading = false;
 
                     if let Ok(mut snap) = snapshot.lock() {
+                        snap.loading = false;
                         snap.source = st.source.clone();
+                        snap.track_path = st.source.clone();
                         snap.track_id = st.track_id.clone();
+                        snap.track_generation = st.track_generation;
                         snap.duration = info.duration_sec;
                         snap.duration_sec = info.duration_sec;
                         snap.codec_badge = Some(info.codec_badge.clone());
@@ -641,6 +779,10 @@ fn open_track(
                 }
                 Err(err) => {
                     dec.stop_if_atmos();
+                    st.loading = false;
+                    if is_stale_track_generation(&st.latest_track_gen, track_generation) {
+                        return;
+                    }
                     sync_snapshot(st, snapshot, "error");
                     emit_state_change(st, "error");
                     emit_event(st, "error", serde_json::json!({ "message": err }));
@@ -648,6 +790,10 @@ fn open_track(
             }
         }
         Err(err) => {
+            st.loading = false;
+            if is_stale_track_generation(&st.latest_track_gen, track_generation) {
+                return;
+            }
             sync_snapshot(st, snapshot, "error");
             emit_state_change(st, "error");
             emit_event(
@@ -659,12 +805,12 @@ fn open_track(
     }
 }
 
-fn run_worker(rx: Receiver<EngineCommand>, snapshot: Arc<Mutex<EngineSnapshot>>) {
-    let default_atmos_engine = if detect_native_atmos_support() {
-        AtmosEnginePreference::Native
-    } else {
-        AtmosEnginePreference::Vanta
-    };
+fn run_worker(
+    rx: Receiver<EngineCommand>,
+    snapshot: Arc<Mutex<EngineSnapshot>>,
+    latest_track_gen: Arc<AtomicU64>,
+) {
+    let (initial_atmos_engine, initial_atmos_profile) = load_initial_atmos_prefs();
 
     let mut st = WorkerState {
         decoder: None,
@@ -680,12 +826,13 @@ fn run_worker(rx: Receiver<EngineCommand>, snapshot: Arc<Mutex<EngineSnapshot>>)
         resampler: StereoResampler::new(48_000, 48_000),
         metrics: Arc::new(BufferMetrics::default()),
         playing: false,
+        loading: false,
         eof_reached: false,
         volume: 1.0,
         bit_perfect: false,
         atmos_mode: AtmosRenderMode::Binaural,
-        atmos_engine_pref: default_atmos_engine,
-        atmos_profile: AtmosSpatialProfile::Studio,
+        atmos_engine_pref: initial_atmos_engine,
+        atmos_profile: initial_atmos_profile,
         active_atmos_engine: None,
         selected_device: None,
         origin: None,
@@ -693,6 +840,8 @@ fn run_worker(rx: Receiver<EngineCommand>, snapshot: Arc<Mutex<EngineSnapshot>>)
         last_telemetry: Instant::now(),
         last_device_check: Instant::now(),
         seek_generation: 0,
+        track_generation: 0,
+        latest_track_gen,
         decode_buf: vec![0.0f32; DECODE_CHUNK_FRAMES * 2],
         decode_buf_714: vec![0.0f32; DECODE_CHUNK_FRAMES * 12],
         resample_buf: Vec::with_capacity(DECODE_CHUNK_FRAMES * 4),
@@ -985,11 +1134,21 @@ fn handle_command(
             headers,
             start_sec,
             proxy,
+            track_generation,
         } => {
             st.seek_generation = st.seek_generation.wrapping_add(1);
             st.origin = Some(origin);
             st.proxy = Some(proxy);
-            open_track(st, snapshot, source, track_id, headers, start_sec, true);
+            open_track(
+                st,
+                snapshot,
+                source,
+                track_id,
+                headers,
+                start_sec,
+                true,
+                track_generation,
+            );
         }
         EngineCommand::Pause => {
             st.playing = false;
@@ -1039,6 +1198,14 @@ fn handle_command(
             st.last_atmos_kind = None;
             if let Ok(mut snap) = snapshot.lock() {
                 snap.active_atmos_engine = None;
+                snap.source = None;
+                snap.track_path = None;
+                snap.track_id = None;
+                snap.loading = false;
+                snap.position = 0.0;
+                snap.position_sec = 0.0;
+                snap.duration = None;
+                snap.duration_sec = None;
             }
             sync_snapshot(st, snapshot, "idle");
             emit_state_change(st, "idle");
@@ -1072,7 +1239,8 @@ fn handle_command(
                         let was_playing = st.playing;
                         let track_id = st.track_id.clone();
                         let headers = st.last_headers.clone();
-                        open_track(st, snapshot, source, track_id, headers, clamped, was_playing);
+                        let gen = st.track_generation;
+                        open_track(st, snapshot, source, track_id, headers, clamped, was_playing, gen);
                         return true;
                     }
                 } else {
@@ -1105,7 +1273,8 @@ fn handle_command(
                         let was_playing = st.playing;
                         let track_id = st.track_id.clone();
                         let headers = st.last_headers.clone();
-                        open_track(st, snapshot, source, track_id, headers, clamped, was_playing);
+                        let gen = st.track_generation;
+                        open_track(st, snapshot, source, track_id, headers, clamped, was_playing, gen);
                         return true;
                     }
                 } else {
@@ -1178,7 +1347,8 @@ fn handle_command(
                         let was_playing = st.playing;
                         let track_id = st.track_id.clone();
                         let headers = st.last_headers.clone();
-                        open_track(st, snapshot, source, track_id, headers, resume_pos, was_playing);
+                        let gen = st.track_generation;
+                        open_track(st, snapshot, source, track_id, headers, resume_pos, was_playing, gen);
                         return true;
                     }
                 } else if !want_714 {
@@ -1190,6 +1360,7 @@ fn handle_command(
             let native_supported = detect_native_atmos_support();
             let sanitized = sanitize_atmos_engine_preference(requested, native_supported);
             st.atmos_engine_pref = sanitized;
+            storage::save_audio_prefs(sanitized.as_str(), st.atmos_profile.as_str());
             if let Ok(mut snap) = snapshot.lock() {
                 snap.atmos_engine = sanitized.as_str();
                 snap.native_atmos_supported = native_supported;
@@ -1211,6 +1382,7 @@ fn handle_command(
                         let was_playing = st.playing;
                         let track_id = st.track_id.clone();
                         let headers = st.last_headers.clone();
+                        let gen = st.track_generation;
                         open_track(
                             st,
                             snapshot,
@@ -1219,6 +1391,7 @@ fn handle_command(
                             headers,
                             resume_pos,
                             was_playing,
+                            gen,
                         );
                         return true;
                     }
@@ -1241,6 +1414,7 @@ fn handle_command(
         }
         EngineCommand::SetAtmosProfile(profile) => {
             st.atmos_profile = profile;
+            storage::save_audio_prefs(st.atmos_engine_pref.as_str(), profile.as_str());
             if let Some(dec) = st.decoder.as_mut() {
                 dec.set_atmos_profile(profile);
             }
@@ -1318,6 +1492,9 @@ fn sync_snapshot(
     let dur = st.track_info.as_ref().and_then(|i| i.duration_sec);
     if let Ok(mut snap) = snapshot.lock() {
         snap.state = state_label;
+        snap.loading = st.loading;
+        snap.track_path = st.source.clone();
+        snap.track_generation = st.track_generation;
         snap.position = pos;
         snap.position_sec = pos;
         snap.duration = dur;
@@ -1347,11 +1524,14 @@ fn emit_state_change_at(st: &WorkerState, state_label: &'static str, pos: f64) {
         "stateChange",
         serde_json::json!({
             "state": state_label,
+            "loading": st.loading,
             "position": pos,
             "positionSec": pos,
             "duration": dur,
             "durationSec": dur,
             "trackId": st.track_id.as_deref(),
+            "trackPath": st.source.as_deref(),
+            "trackGeneration": st.track_generation,
             "source": st.source.as_deref(),
             "atmosEngine": st.atmos_engine_pref.as_str(),
             "atmosProfile": st.atmos_profile.as_str(),
@@ -1385,6 +1565,9 @@ fn emit_progress_at(
         .map(|o| o.played_frames.load(Ordering::Relaxed))
         .unwrap_or(0);
     if let Ok(mut snap) = snapshot.lock() {
+        snap.loading = st.loading;
+        snap.track_path = st.source.clone();
+        snap.track_generation = st.track_generation;
         snap.position = pos;
         snap.position_sec = pos;
         snap.duration = dur;
@@ -1400,7 +1583,10 @@ fn emit_progress_at(
             "position": pos,
             "duration": dur,
             "state": state_label,
+            "loading": st.loading,
             "trackId": st.track_id.as_deref(),
+            "trackPath": st.source.as_deref(),
+            "trackGeneration": st.track_generation,
             "positionSec": pos,
             "durationSec": dur,
             "source": st.source.as_deref(),
@@ -1423,5 +1609,54 @@ fn emit_event(st: &WorkerState, event_name: &str, detail: serde_json::Value) {
             origin: origin.clone(),
             source,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rapid_track_switch_cancels_stale_generations() {
+        let latest = AtomicU64::new(0);
+        let g1 = latest.fetch_add(1, Ordering::SeqCst) + 1;
+        let g2 = latest.fetch_add(1, Ordering::SeqCst) + 1;
+        let g3 = latest.fetch_add(1, Ordering::SeqCst) + 1;
+
+        assert!(is_stale_track_generation(&latest, g1));
+        assert!(is_stale_track_generation(&latest, g2));
+        assert!(!is_stale_track_generation(&latest, g3));
+        assert!(!is_stale_track_generation(&latest, 0));
+    }
+
+    #[test]
+    fn track_switch_immediately_resets_position_to_zero_and_sets_loading() {
+        let snapshot = Arc::new(Mutex::new(EngineSnapshot {
+            state: "playing",
+            loading: false,
+            source: Some("/music/01.mka".to_string()),
+            track_path: Some("/music/01.mka".to_string()),
+            track_id: Some("t1".to_string()),
+            track_generation: 1,
+            position: 142.5,
+            position_sec: 142.5,
+            duration: Some(260.0),
+            duration_sec: Some(260.0),
+            ..EngineSnapshot::default()
+        }));
+
+        reset_snapshot_for_track_loading(&snapshot, "/music/02.mka", Some("t2"), 2, 0.0);
+
+        let snap = snapshot.lock().unwrap();
+        assert_eq!(snap.state, "loading");
+        assert!(snap.loading);
+        assert_eq!(snap.source.as_deref(), Some("/music/02.mka"));
+        assert_eq!(snap.track_path.as_deref(), Some("/music/02.mka"));
+        assert_eq!(snap.track_id.as_deref(), Some("t2"));
+        assert_eq!(snap.track_generation, 2);
+        assert_eq!(snap.position, 0.0);
+        assert_eq!(snap.position_sec, 0.0);
+        assert!(snap.duration.is_none());
+        assert!(snap.duration_sec.is_none());
     }
 }

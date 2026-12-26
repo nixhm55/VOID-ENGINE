@@ -11,6 +11,8 @@ use tao::event_loop::EventLoopProxy;
 
 #[cfg(feature = "max")]
 const INSPECT_ELEMENT_ID: &str = "void-inspect-element";
+#[cfg(feature = "max")]
+const QUIT_ID: &str = "void-menu-quit";
 const RELOAD_ID: &str = "void-menu-reload";
 const BACK_ID: &str = "void-menu-back";
 const FORWARD_ID: &str = "void-menu-forward";
@@ -46,6 +48,16 @@ impl NativeMenu {
         app_menu.append(&PredefinedMenuItem::hide_others(None))?;
         app_menu.append(&PredefinedMenuItem::show_all(None))?;
         app_menu.append(&PredefinedMenuItem::separator())?;
+        // On `max`, route Cmd+Q through our tao EventLoop instead of PredefinedMenuItem::quit
+        // (which invokes [NSApp terminate:nil] directly and bypasses audio shutdown & WKWebView storage flush).
+        #[cfg(feature = "max")]
+        app_menu.append(&MenuItem::with_id(
+            QUIT_ID,
+            format!("Quit {app_name}"),
+            true,
+            Some(Accelerator::new(Modifiers::META, Code::KeyQ)),
+        ))?;
+        #[cfg(not(feature = "max"))]
         app_menu.append(&PredefinedMenuItem::quit(None))?;
         root.append(&app_menu)?;
 
@@ -144,6 +156,8 @@ impl NativeMenu {
                 ZOOM_IN_ID => UserEvent::Shortcut(ShortcutAction::ZoomIn),
                 ZOOM_OUT_ID => UserEvent::Shortcut(ShortcutAction::ZoomOut),
                 ZOOM_RESET_ID => UserEvent::Shortcut(ShortcutAction::ZoomReset),
+                #[cfg(feature = "max")]
+                QUIT_ID => UserEvent::Shortcut(ShortcutAction::Quit),
                 #[cfg(feature = "max")]
                 INSPECT_ELEMENT_ID => UserEvent::InspectElement,
                 #[cfg(feature = "max")]

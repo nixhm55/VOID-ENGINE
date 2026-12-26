@@ -292,6 +292,19 @@ impl AudioOutput {
         }
     }
 
+    /// Applies a smooth 14 ms raised-cosine fade-out to pure `0.0` silence,
+    /// waits for at least 2 silent DMA buffers, and synchronously flushes the
+    /// ring buffer so track switching never emits a "girigiri" / stale-buffer glitch.
+    pub(crate) fn fade_out_and_flush(&self) {
+        self.playing.store(false, Ordering::Release);
+        self.wait_until_silent(50);
+        self.flush_with_fade();
+        #[cfg(target_os = "macos")]
+        if let Ok(mut guard) = self.hog_guard.lock() {
+            guard.release();
+        }
+    }
+
     pub(crate) fn set_playing(&self, is_playing: bool) {
         if is_playing {
             #[cfg(target_os = "macos")]

@@ -5,20 +5,30 @@ use super::{
         native_atmos::{
             detect_native_atmos_support, sanitize_atmos_engine_preference, AtmosEnginePreference,
         },
-        sidecar::{AtmosRenderMode, CavernSupervisor},
+        sidecar::{preload_truehd_background, AtmosRenderMode, CavernSupervisor},
         spatial_brir::AtmosSpatialProfile,
+        storage,
         AudioEngine, EngineCommand,
     },
     UserEvent,
 };
 use serde_json::{json, Value};
-use std::{collections::HashMap, sync::OnceLock};
+use std::{collections::HashMap, path::PathBuf, sync::OnceLock};
 use tao::event_loop::EventLoopProxy;
 
 static ALLOWED_HOST: OnceLock<Option<String>> = OnceLock::new();
 
 pub(crate) fn set_allowed_host(host: Option<String>) {
     let _ = ALLOWED_HOST.set(host.map(|h| h.to_ascii_lowercase()));
+}
+
+pub(crate) fn set_app_id(app_name: &str) {
+    storage::set_app_id(app_name);
+}
+
+#[cfg(feature = "max")]
+pub(crate) fn webview_data_dir() -> PathBuf {
+    storage::webview_data_dir()
 }
 
 pub(crate) fn set_dolby_atmos_enabled(enabled: bool) {
@@ -123,6 +133,7 @@ pub(crate) fn handle(
                     headers,
                     start_sec,
                     proxy: proxy.clone(),
+                    track_generation: 0,
                 })
                 .map_err(|e| (e, "InvalidStateError"))?;
 
@@ -358,6 +369,34 @@ pub(crate) fn handle(
             Ok(Value::Array(
                 expanded.into_iter().map(Value::String).collect(),
             ))
+        }
+        "audio.preloadTrack" => {
+            let source = args
+                .get("source")
+                .or_else(|| args.get("path"))
+                .or_else(|| args.get("url"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let queued = preload_truehd_background(source);
+            Ok(json!({ "ok": true, "queued": queued }))
+        }
+        "audio.saveLibrary" => {
+            let json_str = args
+                .get("json")
+                .or_else(|| args.get("data"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| (
+                    "audio.saveLibrary requires a JSON string argument.".to_string(),
+                    "TypeError",
+                ))?;
+            storage::save_library(json_str).map_err(|e| (e, "OperationError"))?;
+            Ok(json!({ "ok": true }))
+        }
+        "audio.loadLibrary" => {
+            match storage::load_library() {
+                Some(content) => Ok(Value::String(content)),
+                None => Ok(Value::Null),
+            }
         }
         "audio.getState" => {
             let snap = engine.snapshot();

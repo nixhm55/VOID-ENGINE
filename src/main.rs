@@ -267,10 +267,10 @@ pub extern "C" fn init_void_android() {
 
 #[allow(clippy::too_many_lines)]
 fn start_app(config: VoidConfig) -> wry::Result<()> {
-    #[cfg(all(feature = "audio", not(target_os = "android")))]
-    native_bridge::configure_audio(config.dolby_atmos);
-
     let title = non_empty(config.title).unwrap_or_else(|| "VOID".to_string());
+
+    #[cfg(all(feature = "audio", not(target_os = "android")))]
+    native_bridge::configure_audio(config.dolby_atmos, &title);
 
     let mut event_loop_builder = EventLoopBuilder::<native_bridge::UserEvent>::with_user_event();
     let event_loop = event_loop_builder.build();
@@ -325,9 +325,22 @@ fn start_app(config: VoidConfig) -> wry::Result<()> {
 
     let resolved_url = non_empty(config.url);
 
+    // On `max` desktop builds, pin WKWebView / WebView2 / WebKitGTK to a stable
+    // persistent data directory so session cookies, localStorage, and IndexedDB
+    // survive Cmd + Q and app restarts.
+    #[cfg(all(feature = "max", feature = "audio", not(target_os = "android")))]
+    let mut web_context = {
+        let data_dir = native_bridge::webview_data_dir();
+        let _ = fs::create_dir_all(&data_dir);
+        wry::WebContext::new(Some(data_dir))
+    };
+
     let webview = if let Some(url) = resolved_url {
         let target_url = normalize_url(&url);
         let target_host = notification_host(&target_url);
+        #[cfg(all(feature = "max", feature = "audio", not(target_os = "android")))]
+        let builder = WebViewBuilder::new_with_web_context(&mut web_context);
+        #[cfg(not(all(feature = "max", feature = "audio", not(target_os = "android"))))]
         let builder = WebViewBuilder::new();
         #[cfg(all(target_os = "macos", feature = "max"))]
         let builder = builder.with_devtools(true);
@@ -354,6 +367,9 @@ fn start_app(config: VoidConfig) -> wry::Result<()> {
         let (base_dir, entry_file) = resolve_local_asset(&asset_target);
         let entry_url = format!("void://localhost/{entry_file}");
 
+        #[cfg(all(feature = "max", feature = "audio", not(target_os = "android")))]
+        let builder = WebViewBuilder::new_with_web_context(&mut web_context);
+        #[cfg(not(all(feature = "max", feature = "audio", not(target_os = "android"))))]
         let builder = WebViewBuilder::new();
         #[cfg(all(target_os = "macos", feature = "max"))]
         let builder = builder.with_devtools(true);
@@ -416,6 +432,8 @@ fn start_app(config: VoidConfig) -> wry::Result<()> {
     let mut zoom_factor: f64 = 1.0;
 
     event_loop.run(move |event, _, control_flow| {
+        #[cfg(all(feature = "max", feature = "audio", not(target_os = "android")))]
+        let _ = &web_context;
         *control_flow = ControlFlow::Wait;
 
         match event {
@@ -601,6 +619,8 @@ fn start_app(config: VoidConfig) -> wry::Result<()> {
                 native_bridge::ShortcutAction::Quit | native_bridge::ShortcutAction::Close => {
                     #[cfg(all(feature = "audio", not(target_os = "android")))]
                     native_bridge::shutdown_audio();
+                    #[cfg(all(feature = "max", not(target_os = "android")))]
+                    std::thread::sleep(std::time::Duration::from_millis(60));
                     *control_flow = ControlFlow::Exit;
                 }
                 native_bridge::ShortcutAction::Minimize => {
@@ -662,6 +682,8 @@ fn start_app(config: VoidConfig) -> wry::Result<()> {
             } => {
                 #[cfg(all(feature = "audio", not(target_os = "android")))]
                 native_bridge::shutdown_audio();
+                #[cfg(all(feature = "max", not(target_os = "android")))]
+                std::thread::sleep(std::time::Duration::from_millis(60));
                 *control_flow = ControlFlow::Exit;
             }
             _ => {}

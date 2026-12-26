@@ -113,15 +113,20 @@ impl ActiveDecoder {
             } else {
                 atmos_mode
             };
-            supervisor.set_mode(requested_sidecar_mode, 1.0, 1.0)?;
             let meta = if !spec.is_remote() {
                 let normalized = normalize_local_source(&spec.source)?;
                 let normalized_str = normalized.to_string_lossy();
-                supervisor.open_path(&normalized_str)?
+                supervisor.open_path_with_mode(&normalized_str, requested_sidecar_mode, 1.0, 1.0)?
             } else {
                 stream.seek(SeekFrom::Start(0))?;
                 let expected = stream.len().unwrap_or(0) as i64;
-                supervisor.open_stream_chunks(&mut stream, expected)?
+                supervisor.open_stream_chunks_with_mode(
+                    &mut stream,
+                    expected,
+                    requested_sidecar_mode,
+                    1.0,
+                    1.0,
+                )?
             };
             let duration_sec = if meta.total_samples > 0 && meta.sample_rate > 0 {
                 Some(meta.total_samples as f64 / meta.sample_rate as f64)
@@ -130,8 +135,21 @@ impl ActiveDecoder {
             };
             let is_714 = meta.channels == 12;
             let brir = if is_714 {
+                eprintln!(
+                    "[void-audio] Atmos 12ch 7.1.4 active (profile={}, preferNative714={}, sr={}Hz, objects={})",
+                    atmos_profile.as_str(),
+                    prefer_714,
+                    meta.sample_rate,
+                    meta.object_count
+                );
                 Some(SpatialBrirRenderer::new(meta.sample_rate, atmos_profile))
             } else {
+                eprintln!(
+                    "[void-audio] Atmos 2ch fallback active (requested={:?}, channels={}, sr={}Hz)",
+                    requested_sidecar_mode,
+                    meta.channels,
+                    meta.sample_rate
+                );
                 None
             };
             let codec_badge =

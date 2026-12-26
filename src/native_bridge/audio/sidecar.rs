@@ -137,7 +137,7 @@ impl Default for SupervisorState {
         Self {
             proc: None,
             last_activity: Instant::now(),
-            mode: AtmosRenderMode::Binaural,
+            mode: AtmosRenderMode::Layout714,
             lfe_gain: 1.0,
             dialnorm_gain: 1.0,
             active_stream: false,
@@ -253,13 +253,41 @@ impl CavernSupervisor {
         Ok(())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn open_path(&self, path: &str) -> io::Result<AtmosMetadata> {
+        let (mode, lfe, dial) = {
+            let st = self.state.lock().unwrap();
+            (st.mode, st.lfe_gain, st.dialnorm_gain)
+        };
+        self.open_path_with_mode(path, mode, lfe, dial)
+    }
+
+    /// Atomically configures `CMD_SET_MODE` and opens `path` under a single
+    /// supervisor lock so 12-channel `Layout714` can never race or drop back to
+    /// 2-channel `Binaural` between calls.
+    pub(crate) fn open_path_with_mode(
+        &self,
+        path: &str,
+        mode: AtmosRenderMode,
+        lfe_gain: f32,
+        dialnorm_gain: f32,
+    ) -> io::Result<AtmosMetadata> {
         let mut last_err = None;
         for _ in 0..=MAX_SPAWN_RETRIES {
             let mut st = self.state.lock().unwrap();
+            st.mode = mode;
+            st.lfe_gain = lfe_gain;
+            st.dialnorm_gain = dialnorm_gain;
             ensure_spawned(&mut st, &self.state)?;
             st.last_activity = Instant::now();
             let proc = st.proc.as_mut().unwrap();
+            if let Err(err) = send_mode_frame(proc, mode, lfe_gain, dialnorm_gain) {
+                last_err = Some(err);
+                if let Some(dead) = st.proc.take() {
+                    dead.kill_and_reap();
+                }
+                continue;
+            }
             match proc
                 .send_frame(CMD_OPEN_PATH, path.as_bytes())
                 .and_then(|_| proc.recv_frame())
@@ -293,15 +321,22 @@ impl CavernSupervisor {
         Err(last_err.unwrap_or_else(|| io::Error::other("Could not open Atmos stream in sidecar")))
     }
 
-    pub(crate) fn open_stream_chunks<R: Read>(
+    pub(crate) fn open_stream_chunks_with_mode<R: Read>(
         &self,
         reader: &mut R,
         expected_len: i64,
+        mode: AtmosRenderMode,
+        lfe_gain: f32,
+        dialnorm_gain: f32,
     ) -> io::Result<AtmosMetadata> {
         let mut st = self.state.lock().unwrap();
+        st.mode = mode;
+        st.lfe_gain = lfe_gain;
+        st.dialnorm_gain = dialnorm_gain;
         ensure_spawned(&mut st, &self.state)?;
         st.last_activity = Instant::now();
         let proc = st.proc.as_mut().unwrap();
+        send_mode_frame(proc, mode, lfe_gain, dialnorm_gain)?;
 
         proc.send_frame(CMD_OPEN_CHUNK_START, &expected_len.to_le_bytes())?;
         expect_ok(proc)?;
@@ -417,6 +452,124 @@ impl Drop for CavernSupervisor {
     }
 }
 
+/// Serialized, latest-wins background preloader for Blu-ray TrueHD Atmos
+/// (`.mka`, `.mkv`, `.thd`, `.mlp`). Invokes `cavern --preload <path>` on a
+/// dedicated low-priority thread so it never blocks or contends with active
+/// playback on the main `CavernSupervisor` stdio pipe.
+pub(crate) fn preload_truehd_background(source: &str) -> bool {
+    if !CavernSupervisor::is_supported() {
+        return false;
+    }
+    let trimmed = source.trim();
+    if trimmed.is_empty() || super::stream::is_remote_source(trimmed) {
+        return false;
+    }
+    let Ok(normalized) = super::stream::normalize_local_source(trimmed) else {
+        return false;
+    };
+    if !normalized.is_file() {
+        return false;
+    }
+    let lower = normalized.to_string_lossy().to_ascii_lowercase();
+    let is_truehd_candidate = lower.ends_with(".mka")
+        || lower.ends_with(".mkv")
+        || lower.ends_with(".thd")
+        || lower.ends_with(".mlp");
+    if !is_truehd_candidate {
+        return false;
+    }
+
+    struct PreloadSlot {
+        pending: Mutex<Option<PathBuf>>,
+        worker_running: AtomicBool,
+    }
+
+    static PRELOAD_SLOT: OnceLock<PreloadSlot> = OnceLock::new();
+    let slot = PRELOAD_SLOT.get_or_init(|| PreloadSlot {
+        pending: Mutex::new(None),
+        worker_running: AtomicBool::new(false),
+    });
+
+    if let Ok(mut guard) = slot.pending.lock() {
+        *guard = Some(normalized);
+    } else {
+        return false;
+    }
+
+    if slot
+        .worker_running
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        let spawn_res = std::thread::Builder::new()
+            .name("void-truehd-preload".into())
+            .spawn(move || loop {
+                let next_path = slot.pending.lock().ok().and_then(|mut g| g.take());
+                let Some(path) = next_path else {
+                    slot.worker_running.store(false, Ordering::Release);
+                    // Double-check in case a new request arrived right before clearing the flag.
+                    let has_more = slot.pending.lock().ok().is_some_and(|g| g.is_some());
+                    if has_more
+                        && slot
+                            .worker_running
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        continue;
+                    }
+                    break;
+                };
+                run_truehd_preload_once(&path);
+            });
+        if spawn_res.is_err() {
+            slot.worker_running.store(false, Ordering::Release);
+            return false;
+        }
+    }
+
+    true
+}
+
+fn run_truehd_preload_once(path: &Path) {
+    let Some(bin) = CavernSupervisor::resolve_binary_path() else {
+        return;
+    };
+    let mut cmd = Command::new(&bin);
+    cmd.arg("--preload")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .env("DOTNET_gcServer", "0")
+        .env("DOTNET_GCHeapHardLimit", "0x8000000");
+
+    if env::var_os("VOID_TRUEHD_TIMEOUT_SECS").is_none() {
+        cmd.env("VOID_TRUEHD_TIMEOUT_SECS", TRUEHD_DECODE_TIMEOUT_SECS);
+    }
+    if env::var_os("VOID_TRUEHD_CACHE_DIR").is_none() {
+        cmd.env("VOID_TRUEHD_CACHE_DIR", super::storage::truehd_cache_dir());
+    }
+    if let Some(bundled_truehdd) = CavernSupervisor::resolve_truehdd_binary_path(&bin) {
+        cmd.env("VOID_TRUEHDD_BIN", &bundled_truehdd);
+    }
+    if let Some(home) = env::var_os("HOME") {
+        cmd.env("HOME", &home);
+    }
+    if let Some(enriched_path) = build_sidecar_path_env(bin.parent()) {
+        cmd.env("PATH", enriched_path);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+        cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+    }
+
+    let _ = cmd.status();
+}
+
 fn ensure_spawned(
     st: &mut SupervisorState,
     shared: &Arc<Mutex<SupervisorState>>,
@@ -454,6 +607,9 @@ fn ensure_spawned(
 
     if env::var_os("VOID_TRUEHD_TIMEOUT_SECS").is_none() {
         cmd.env("VOID_TRUEHD_TIMEOUT_SECS", TRUEHD_DECODE_TIMEOUT_SECS);
+    }
+    if env::var_os("VOID_TRUEHD_CACHE_DIR").is_none() {
+        cmd.env("VOID_TRUEHD_CACHE_DIR", super::storage::truehd_cache_dir());
     }
     if let Some(bundled_truehdd) = CavernSupervisor::resolve_truehdd_binary_path(&bin) {
         cmd.env("VOID_TRUEHDD_BIN", &bundled_truehdd);

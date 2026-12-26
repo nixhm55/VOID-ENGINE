@@ -53,8 +53,14 @@ fn take_audio_worker_slot() -> Option<AudioWorkerSlot> {
 }
 
 #[cfg(all(feature = "audio", not(target_os = "android")))]
-pub(crate) fn configure_audio(dolby_atmos: bool) {
+pub(crate) fn configure_audio(dolby_atmos: bool, app_name: &str) {
+    audio_bridge::set_app_id(app_name);
     audio_bridge::set_dolby_atmos_enabled(dolby_atmos);
+}
+
+#[cfg(all(feature = "max", feature = "audio", not(target_os = "android")))]
+pub(crate) fn webview_data_dir() -> std::path::PathBuf {
+    audio_bridge::webview_data_dir()
 }
 
 #[cfg(all(feature = "audio", not(target_os = "android")))]

@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using Cavern;
 using Cavern.Format;
@@ -644,6 +645,7 @@ internal sealed class DecoderSession : IDisposable
     private Stream? _ownedStream;
     private string? _tempChunkPath;
     private string? _tempWorkDir;
+    private bool _tempWorkDirIsCached;
 
     private RenderMode _mode = RenderMode.Binaural;
     private float _lfeGain = 1.0f;
@@ -734,6 +736,25 @@ internal sealed class DecoderSession : IDisposable
         }
     }
 
+    public static bool PreloadTrueHd(string sourcePath)
+    {
+        if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath))
+        {
+            return false;
+        }
+        if (!IsTrueHdSourcePath(sourcePath))
+        {
+            return false;
+        }
+        string? truehddPath = ResolveTruehddPath();
+        if (string.IsNullOrEmpty(truehddPath))
+        {
+            return false;
+        }
+        _ = EnsureTrueHdDecodedCached(sourcePath, truehddPath, out _);
+        return true;
+    }
+
     private (int SampleRate, ushort Channels, bool HasObjects, ushort ObjectCount, long TotalSamples) OpenTrueHdViaTruehdd(
         string sourcePath,
         string? extraTempFile)
@@ -742,31 +763,38 @@ internal sealed class DecoderSession : IDisposable
             ?? throw new InvalidOperationException(
                 "Dolby TrueHD Atmos decoder ('truehdd') was not found alongside the application binaries.");
 
+        // Use persistent atomic DAMF disk cache for real local files so repeat plays
+        // and prefetched next tracks start instantaneously (0 ms demux/decode).
+        if (string.IsNullOrEmpty(extraTempFile))
+        {
+            try
+            {
+                (string decodedPath, string cacheDir) = EnsureTrueHdDecodedCached(sourcePath, truehddPath, out _);
+                AudioReader cachedReader = AudioReader.Open(decodedPath);
+                return InitializeReader(
+                    cachedReader,
+                    ownedStream: null,
+                    tempPath: null,
+                    tempWorkDir: cacheDir,
+                    workDirIsCached: true);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[cavern-sidecar] TrueHD cache note (falling back to temp): {ex.Message}");
+            }
+        }
+
         string workDir = CreateTempWorkDir();
         try
         {
-            string ext = Path.GetExtension(sourcePath);
-            bool isRawTrueHd = ext.Equals(".thd", StringComparison.OrdinalIgnoreCase)
-                || ext.Equals(".mlp", StringComparison.OrdinalIgnoreCase)
-                || FileStartsWithTrueHdSync(sourcePath);
-
-            string rawThdPath;
-            if (isRawTrueHd)
-            {
-                rawThdPath = sourcePath;
-            }
-            else
-            {
-                rawThdPath = Path.Combine(workDir, "input.thd");
-                ExtractTrueHdElementaryStream(sourcePath, rawThdPath);
-            }
-
-            string masterPrefix = Path.Combine(workDir, "master");
-            RunTruehddDecode(truehddPath, rawThdPath, masterPrefix);
-
-            string decodedPath = FindDecodedTrueHdOutput(workDir);
+            string decodedPath = DecodeTrueHdIntoDir(sourcePath, truehddPath, workDir);
             AudioReader reader = AudioReader.Open(decodedPath);
-            return InitializeReader(reader, ownedStream: null, tempPath: extraTempFile, tempWorkDir: workDir);
+            return InitializeReader(
+                reader,
+                ownedStream: null,
+                tempPath: extraTempFile,
+                tempWorkDir: workDir,
+                workDirIsCached: false);
         }
         catch
         {
@@ -774,6 +802,234 @@ internal sealed class DecoderSession : IDisposable
             TryDeleteFile(extraTempFile);
             throw;
         }
+    }
+
+    private static string DecodeTrueHdIntoDir(string sourcePath, string truehddPath, string workDir)
+    {
+        string ext = Path.GetExtension(sourcePath);
+        bool isRawTrueHd = ext.Equals(".thd", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".mlp", StringComparison.OrdinalIgnoreCase)
+            || FileStartsWithTrueHdSync(sourcePath);
+
+        string rawThdPath;
+        bool createdRawThd = false;
+        if (isRawTrueHd)
+        {
+            rawThdPath = sourcePath;
+        }
+        else
+        {
+            rawThdPath = Path.Combine(workDir, "input.thd");
+            ExtractTrueHdElementaryStream(sourcePath, rawThdPath);
+            createdRawThd = true;
+        }
+
+        string masterPrefix = Path.Combine(workDir, "master");
+        RunTruehddDecode(truehddPath, rawThdPath, masterPrefix);
+        if (createdRawThd)
+        {
+            // Intermediate raw .thd is no longer needed once DAMF master is decoded.
+            TryDeleteFile(rawThdPath);
+        }
+        return FindDecodedTrueHdOutput(workDir);
+    }
+
+    internal static string ResolveTrueHdCacheRoot()
+    {
+        string? explicitDir = Environment.GetEnvironmentVariable("VOID_TRUEHD_CACHE_DIR");
+        if (!string.IsNullOrWhiteSpace(explicitDir))
+        {
+            return explicitDir;
+        }
+        if (OperatingSystem.IsMacOS())
+        {
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            return Path.Combine(home, "Library", "Caches", "void-engine", "truehd-cache");
+        }
+        if (OperatingSystem.IsWindows())
+        {
+            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            return Path.Combine(local, "void-engine", "truehd-cache");
+        }
+        string? xdg = Environment.GetEnvironmentVariable("XDG_CACHE_HOME");
+        string cacheBase = !string.IsNullOrWhiteSpace(xdg)
+            ? xdg
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".cache");
+        return Path.Combine(cacheBase, "void-engine", "truehd-cache");
+    }
+
+    internal static long ResolveTrueHdCacheMaxBytes()
+    {
+        const long defaultCap = 4L * 1024 * 1024 * 1024; // 4 GB default LRU cap
+        string? raw = Environment.GetEnvironmentVariable("VOID_TRUEHD_CACHE_MAX_BYTES");
+        if (long.TryParse(raw, out long parsed) && parsed >= 64L * 1024 * 1024)
+        {
+            return parsed;
+        }
+        return defaultCap;
+    }
+
+    internal static string ComputeTrueHdCacheKey(string sourcePath)
+    {
+        string fullPath = Path.GetFullPath(sourcePath);
+        var info = new FileInfo(fullPath);
+        string fingerprint = $"{fullPath}|{info.Length}|{info.LastWriteTimeUtc.Ticks}";
+        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(fingerprint));
+        return Convert.ToHexString(hash, 0, 16).ToLowerInvariant();
+    }
+
+    internal static bool TryFindCachedTrueHdOutput(string entryDir, out string decodedPath)
+    {
+        decodedPath = string.Empty;
+        if (!Directory.Exists(entryDir)) return false;
+        try
+        {
+            decodedPath = FindDecodedTrueHdOutput(entryDir);
+            TouchLastAccess(entryDir);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void TouchLastAccess(string entryDir)
+    {
+        try
+        {
+            string marker = Path.Combine(entryDir, ".last_access");
+            File.WriteAllText(marker, DateTime.UtcNow.Ticks.ToString());
+        }
+        catch
+        {
+            // Best-effort LRU timestamp update
+        }
+    }
+
+    private static (string DecodedPath, string CacheDir) EnsureTrueHdDecodedCached(
+        string sourcePath,
+        string truehddPath,
+        out bool wasCacheHit)
+    {
+        string cacheRoot = ResolveTrueHdCacheRoot();
+        Directory.CreateDirectory(cacheRoot);
+        string key = ComputeTrueHdCacheKey(sourcePath);
+        string finalDir = Path.Combine(cacheRoot, key);
+
+        if (TryFindCachedTrueHdOutput(finalDir, out string cachedPath))
+        {
+            wasCacheHit = true;
+            Console.Error.WriteLine($"[cavern-sidecar] TrueHD DAMF cache HIT (key={key})");
+            return (cachedPath, finalDir);
+        }
+
+        wasCacheHit = false;
+        string stagingDir = Path.Combine(cacheRoot, $".tmp-{key}-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(stagingDir);
+        try
+        {
+            _ = DecodeTrueHdIntoDir(sourcePath, truehddPath, stagingDir);
+            TouchLastAccess(stagingDir);
+
+            try
+            {
+                Directory.Move(stagingDir, finalDir);
+            }
+            catch (IOException)
+            {
+                // Another concurrent preload/open may have committed finalDir first.
+                TryDeleteDirectory(stagingDir);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                TryDeleteDirectory(stagingDir);
+            }
+
+            if (!TryFindCachedTrueHdOutput(finalDir, out string committedPath))
+            {
+                throw new InvalidDataException("TrueHD cache commit succeeded but decoded output was missing.");
+            }
+
+            EnforceTrueHdCacheCap(cacheRoot, ResolveTrueHdCacheMaxBytes(), protectedDir: finalDir);
+            Console.Error.WriteLine($"[cavern-sidecar] TrueHD DAMF cached atomically (key={key})");
+            return (committedPath, finalDir);
+        }
+        catch
+        {
+            TryDeleteDirectory(stagingDir);
+            throw;
+        }
+    }
+
+    internal static void EnforceTrueHdCacheCap(string cacheRoot, long maxBytes, string? protectedDir)
+    {
+        try
+        {
+            if (!Directory.Exists(cacheRoot)) return;
+            var entries = new List<(string Dir, long Bytes, DateTime LastAccessUtc)>();
+            long totalBytes = 0;
+
+            foreach (string dir in Directory.GetDirectories(cacheRoot))
+            {
+                string name = Path.GetFileName(dir);
+                if (name.StartsWith(".tmp-", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                long bytes = ComputeDirectorySize(dir);
+                string marker = Path.Combine(dir, ".last_access");
+                DateTime accessed = File.Exists(marker)
+                    ? File.GetLastWriteTimeUtc(marker)
+                    : Directory.GetLastWriteTimeUtc(dir);
+                entries.Add((dir, bytes, accessed));
+                totalBytes += bytes;
+            }
+
+            if (totalBytes <= maxBytes) return;
+
+            entries.Sort((a, b) => a.LastAccessUtc.CompareTo(b.LastAccessUtc));
+            string? protectedFull = string.IsNullOrEmpty(protectedDir) ? null : Path.GetFullPath(protectedDir);
+            foreach (var entry in entries)
+            {
+                if (totalBytes <= maxBytes) break;
+                if (protectedFull is not null
+                    && string.Equals(Path.GetFullPath(entry.Dir), protectedFull, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                try
+                {
+                    Directory.Delete(entry.Dir, recursive: true);
+                    totalBytes -= entry.Bytes;
+                }
+                catch
+                {
+                    // Skip busy cache directories
+                }
+            }
+        }
+        catch
+        {
+            // Best-effort LRU eviction
+        }
+    }
+
+    private static long ComputeDirectorySize(string dir)
+    {
+        long total = 0;
+        try
+        {
+            foreach (string file in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+            {
+                try { total += new FileInfo(file).Length; } catch { /* ignore */ }
+            }
+        }
+        catch
+        {
+            // Ignore partial directory scans
+        }
+        return total;
     }
 
     internal static string[] GetTruehddCandidateNames(bool isWindows, bool isMacOs, Architecture arch)
@@ -1262,7 +1518,8 @@ internal sealed class DecoderSession : IDisposable
         AudioReader reader,
         Stream? ownedStream,
         string? tempPath,
-        string? tempWorkDir)
+        string? tempWorkDir,
+        bool workDirIsCached = false)
     {
         try
         {
@@ -1383,6 +1640,7 @@ internal sealed class DecoderSession : IDisposable
             _ownedStream = ownedStream;
             _tempChunkPath = tempPath;
             _tempWorkDir = tempWorkDir;
+            _tempWorkDirIsCached = workDirIsCached;
             _sampleRate = listener.SampleRate;
             _totalSamples = reader.Length;
             _samplesRendered = 0;
@@ -1405,7 +1663,10 @@ internal sealed class DecoderSession : IDisposable
             reader.Dispose();
             ownedStream?.Dispose();
             TryDeleteFile(tempPath);
-            TryDeleteDirectory(tempWorkDir);
+            if (!workDirIsCached)
+            {
+                TryDeleteDirectory(tempWorkDir);
+            }
             throw;
         }
     }
@@ -1707,8 +1968,12 @@ internal sealed class DecoderSession : IDisposable
 
         TryDeleteFile(_tempChunkPath);
         _tempChunkPath = null;
-        TryDeleteDirectory(_tempWorkDir);
+        if (!_tempWorkDirIsCached)
+        {
+            TryDeleteDirectory(_tempWorkDir);
+        }
         _tempWorkDir = null;
+        _tempWorkDirIsCached = false;
         _samplesRendered = 0;
         _totalSamples = 0;
     }
@@ -1857,6 +2122,19 @@ internal static class Program
         if (args.Length > 0 && args[0] == "--self-test")
         {
             return RunSelfTest();
+        }
+        if (args.Length >= 2 && args[0] == "--preload")
+        {
+            try
+            {
+                DecoderSession.PreloadTrueHd(args[1]);
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[cavern-sidecar] preload note: {ex.Message}");
+                return 0;
+            }
         }
 
         using var input = Console.OpenStandardInput();
@@ -2075,6 +2353,11 @@ internal static class Program
                 Console.Error.WriteLine("[cavern-sidecar] self-test FAILED: pure-C# Matroska TrueHD extraction check failed.");
                 return 1;
             }
+            if (!VerifyTrueHdDiskCacheSelfTest())
+            {
+                Console.Error.WriteLine("[cavern-sidecar] self-test FAILED: TrueHD DAMF disk cache key/atomic/LRU check failed.");
+                return 1;
+            }
 
             // Verify bundled truehdd candidate ordering across macOS, Windows, and Linux
             var macArm = DecoderSession.GetTruehddCandidateNames(isWindows: false, isMacOs: true, Architecture.Arm64);
@@ -2231,6 +2514,56 @@ internal static class Program
         using var dst = new MemoryStream();
         if (!MatroskaTrueHdDemuxer.TryExtract(src, dst)) return false;
         return dst.ToArray().AsSpan().SequenceEqual(expected);
+    }
+
+    private static bool VerifyTrueHdDiskCacheSelfTest()
+    {
+        string root = Path.Combine(Path.GetTempPath(), $"void-truehd-cache-test-{Guid.NewGuid():N}");
+        try
+        {
+            Directory.CreateDirectory(root);
+            string sampleFile = Path.Combine(root, "track.mka");
+            File.WriteAllBytes(sampleFile, new byte[] { 1, 2, 3, 4 });
+
+            string key1 = DecoderSession.ComputeTrueHdCacheKey(sampleFile);
+            string key2 = DecoderSession.ComputeTrueHdCacheKey(sampleFile);
+            if (string.IsNullOrEmpty(key1) || key1 != key2 || key1.Length != 32) return false;
+
+            // Mutating file size must invalidate the cache key
+            File.WriteAllBytes(sampleFile, new byte[] { 1, 2, 3, 4, 5, 6 });
+            string key3 = DecoderSession.ComputeTrueHdCacheKey(sampleFile);
+            if (key3 == key1) return false;
+
+            // Atomic staging -> rename + cache hit check + LRU eviction respecting protected entry
+            string cacheRoot = Path.Combine(root, "cache");
+            Directory.CreateDirectory(cacheRoot);
+
+            string oldDir = Path.Combine(cacheRoot, "entry_old");
+            Directory.CreateDirectory(oldDir);
+            File.WriteAllBytes(Path.Combine(oldDir, "master.atmos"), new byte[1024]);
+            string oldMarker = Path.Combine(oldDir, ".last_access");
+            File.WriteAllText(oldMarker, "1");
+            File.SetLastWriteTimeUtc(oldMarker, DateTime.UtcNow.AddHours(-2));
+
+            string stageDir = Path.Combine(cacheRoot, ".tmp-new-stage");
+            string newDir = Path.Combine(cacheRoot, "entry_new");
+            Directory.CreateDirectory(stageDir);
+            File.WriteAllBytes(Path.Combine(stageDir, "master.atmos"), new byte[1024]);
+            Directory.Move(stageDir, newDir);
+
+            if (!DecoderSession.TryFindCachedTrueHdOutput(newDir, out string found) || !found.EndsWith("master.atmos"))
+            {
+                return false;
+            }
+
+            // Cap at 1500 bytes: must evict entry_old and keep protected entry_new
+            DecoderSession.EnforceTrueHdCacheCap(cacheRoot, maxBytes: 1500, protectedDir: newDir);
+            return !Directory.Exists(oldDir) && Directory.Exists(newDir);
+        }
+        finally
+        {
+            try { if (Directory.Exists(root)) Directory.Delete(root, recursive: true); } catch { /* ignore */ }
+        }
     }
 
     private static void WriteMetadata(

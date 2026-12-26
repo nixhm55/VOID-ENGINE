@@ -114,6 +114,17 @@
     getState() {
       return call('audio.getState');
     },
+    preloadTrack(source) {
+      const path = typeof source === 'string' ? source : (source && (source.source || source.path || source.url)) || '';
+      return call('audio.preloadTrack', { source: String(path) });
+    },
+    saveLibrary(jsonString) {
+      const serialized = typeof jsonString === 'string' ? jsonString : JSON.stringify(jsonString);
+      return call('audio.saveLibrary', { json: serialized });
+    },
+    loadLibrary() {
+      return call('audio.loadLibrary');
+    },
     pickFiles(options = {}) {
       const payload = {
         multiple: options && typeof options.multiple === 'boolean' ? options.multiple : true,
