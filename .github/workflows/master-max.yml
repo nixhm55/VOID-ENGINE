@@ -10,11 +10,15 @@ permissions:
 
 env:
   ENGINE_PROFILE: max
+  CARGO_INCREMENTAL: 0
+  DOTNET_CLI_TELEMETRY_OPTOUT: 1
+  DOTNET_NOLOGO: 1
 
 jobs:
   master-macos:
     name: Build macOS Max master binary
     runs-on: macos-15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -28,8 +32,22 @@ jobs:
         with:
           key: master-macos-universal-${{ env.ENGINE_PROFILE }}-${{ steps.rust.outputs.cachekey }}
           cache-targets: true
+      - name: Cache compiled truehdd binaries (macOS arm64 + x64)
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            dist/truehdd-arm64/bin/truehdd
+            dist/truehdd-x64/bin/truehdd
+          key: truehdd-macos-v1-${{ steps.rust.outputs.cachekey }}
+      - name: Cache NuGet packages for Cavern NativeAOT
+        uses: actions/cache@v6.1.0
+        with:
+          path: ~/.nuget/packages
+          key: nuget-macos-${{ hashFiles('sidecars/cavern-sidecar/CavernSidecar.csproj') }}
+          restore-keys: nuget-macos-
       - name: Build both macOS architectures, Cavern NativeAOT sidecars, truehdd, and pre-built DMG template
         run: |
+          set -euo pipefail
           cargo build --release --bin void --no-default-features --features "$ENGINE_PROFILE" --target x86_64-apple-darwin
           cargo build --release --bin void --no-default-features --features "$ENGINE_PROFILE" --target aarch64-apple-darwin
           mkdir -p dist output
@@ -45,12 +63,16 @@ jobs:
           chmod +x "dist/void-engine-${ENGINE_PROFILE}-macos-universal"
           bash scripts/build-macos-template-dmg.sh "dist/void-engine-${ENGINE_PROFILE}-macos-universal" "dist/void-engine-${ENGINE_PROFILE}-macos-template.dmg"
           cp dist/void-engine-${ENGINE_PROFILE}-macos-* output/
-          dotnet publish sidecars/cavern-sidecar/CavernSidecar.csproj -c Release -r osx-arm64 -o dist/cavern-arm64
-          dotnet publish sidecars/cavern-sidecar/CavernSidecar.csproj -c Release -r osx-x64 -o dist/cavern-x64
+          dotnet publish sidecars/cavern-sidecar/CavernSidecar.csproj -c Release -r osx-arm64 -o dist/cavern-arm64 --nologo
+          dotnet publish sidecars/cavern-sidecar/CavernSidecar.csproj -c Release -r osx-x64 -o dist/cavern-x64 --nologo
           cp dist/cavern-arm64/cavern-sidecar output/cavern-aarch64-apple-darwin
           cp dist/cavern-x64/cavern-sidecar output/cavern-x86_64-apple-darwin
-          cargo install truehdd --locked --target aarch64-apple-darwin --root dist/truehdd-arm64
-          cargo install truehdd --locked --target x86_64-apple-darwin --root dist/truehdd-x64
+          if [[ ! -x dist/truehdd-arm64/bin/truehdd ]]; then
+            cargo install truehdd --locked --target aarch64-apple-darwin --root dist/truehdd-arm64
+          fi
+          if [[ ! -x dist/truehdd-x64/bin/truehdd ]]; then
+            cargo install truehdd --locked --target x86_64-apple-darwin --root dist/truehdd-x64
+          fi
           cp dist/truehdd-arm64/bin/truehdd output/truehdd-aarch64-apple-darwin
           cp dist/truehdd-x64/bin/truehdd output/truehdd-x86_64-apple-darwin
           chmod +x output/cavern-aarch64-apple-darwin output/cavern-x86_64-apple-darwin output/truehdd-aarch64-apple-darwin output/truehdd-x86_64-apple-darwin
@@ -66,6 +88,7 @@ jobs:
   master-windows:
     name: Build Windows Max master binary
     runs-on: windows-2025
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: ilammy/msvc-dev-cmd@v1
@@ -78,16 +101,33 @@ jobs:
         with:
           key: master-windows-x64-${{ env.ENGINE_PROFILE }}-${{ steps.rust.outputs.cachekey }}
           cache-targets: true
+      - name: Cache compiled truehdd binary (Windows x64)
+        uses: actions/cache@v6.1.0
+        with:
+          path: dist/truehdd-win-x64/bin/truehdd.exe
+          key: truehdd-windows-x64-v1-${{ steps.rust.outputs.cachekey }}
+      - name: Cache NuGet packages for Cavern NativeAOT
+        uses: actions/cache@v6.1.0
+        with:
+          path: ~/.nuget/packages
+          key: nuget-windows-${{ hashFiles('sidecars/cavern-sidecar/CavernSidecar.csproj') }}
+          restore-keys: nuget-windows-
       - name: Build Windows master binary, Cavern NativeAOT sidecar, truehdd, and pre-compiled template MSI
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           cargo build --release --bin void --no-default-features --features $env:ENGINE_PROFILE
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force output | Out-Null
           Copy-Item target/release/void.exe "output/void-engine-$env:ENGINE_PROFILE-windows-x86_64.exe"
           ./scripts/build-windows-template-msi.ps1 -MasterExe "output/void-engine-$env:ENGINE_PROFILE-windows-x86_64.exe" -OutputMsi "output/void-engine-$env:ENGINE_PROFILE-windows-template.msi"
-          dotnet publish sidecars/cavern-sidecar/CavernSidecar.csproj -c Release -r win-x64 -o dist/cavern-win-x64
+          dotnet publish sidecars/cavern-sidecar/CavernSidecar.csproj -c Release -r win-x64 -o dist/cavern-win-x64 --nologo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item dist/cavern-win-x64/cavern-sidecar.exe "output/cavern-x86_64-pc-windows-msvc.exe"
-          cargo install truehdd --locked --root dist/truehdd-win-x64
+          if (-not (Test-Path -LiteralPath 'dist/truehdd-win-x64/bin/truehdd.exe')) {
+            cargo install truehdd --locked --root dist/truehdd-win-x64
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           Copy-Item dist/truehdd-win-x64/bin/truehdd.exe "output/truehdd-x86_64-pc-windows-msvc.exe"
       - uses: actions/upload-artifact@v7
         with:
@@ -102,12 +142,17 @@ jobs:
   master-linux:
     name: Build Linux Max master binary
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - name: Install native WebKit and ALSA audio build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
+          set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends build-essential clang zlib1g-dev pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev libdbus-1-dev libasound2-dev
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential clang zlib1g-dev pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev libdbus-1-dev libasound2-dev
       - uses: dtolnay/rust-toolchain@stable
         id: rust
       - uses: actions/setup-dotnet@v4
@@ -117,14 +162,28 @@ jobs:
         with:
           key: master-linux-x64-${{ env.ENGINE_PROFILE }}-${{ steps.rust.outputs.cachekey }}
           cache-targets: true
+      - name: Cache compiled truehdd binary (Linux x64)
+        uses: actions/cache@v6.1.0
+        with:
+          path: dist/truehdd-linux-x64/bin/truehdd
+          key: truehdd-linux-x64-v1-${{ steps.rust.outputs.cachekey }}
+      - name: Cache NuGet packages for Cavern NativeAOT
+        uses: actions/cache@v6.1.0
+        with:
+          path: ~/.nuget/packages
+          key: nuget-linux-${{ hashFiles('sidecars/cavern-sidecar/CavernSidecar.csproj') }}
+          restore-keys: nuget-linux-
       - name: Build Linux master binary, Cavern NativeAOT sidecar, and truehdd
         run: |
+          set -euo pipefail
           cargo build --release --bin void --no-default-features --features "$ENGINE_PROFILE"
           mkdir -p dist output
           cp target/release/void "output/void-engine-${ENGINE_PROFILE}-linux-x86_64"
-          dotnet publish sidecars/cavern-sidecar/CavernSidecar.csproj -c Release -r linux-x64 -o dist/cavern-linux-x64
+          dotnet publish sidecars/cavern-sidecar/CavernSidecar.csproj -c Release -r linux-x64 -o dist/cavern-linux-x64 --nologo
           cp dist/cavern-linux-x64/cavern-sidecar output/cavern-x86_64-unknown-linux-gnu
-          cargo install truehdd --locked --root dist/truehdd-linux-x64
+          if [[ ! -x dist/truehdd-linux-x64/bin/truehdd ]]; then
+            cargo install truehdd --locked --root dist/truehdd-linux-x64
+          fi
           cp dist/truehdd-linux-x64/bin/truehdd output/truehdd-x86_64-unknown-linux-gnu
           chmod +x "output/void-engine-${ENGINE_PROFILE}-linux-x86_64" output/cavern-x86_64-unknown-linux-gnu output/truehdd-x86_64-unknown-linux-gnu
       - uses: actions/upload-artifact@v7
@@ -139,6 +198,7 @@ jobs:
   master-android:
     name: Build Android Max master APK
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
       WRY_ANDROID_PACKAGE: com.void.void
       WRY_ANDROID_LIBRARY: void
@@ -184,6 +244,7 @@ jobs:
           tool: cargo-apk
       - name: Build generic Android template APK
         run: |
+          set -euo pipefail
           cargo apk build --lib --release --no-default-features --features "$ENGINE_PROFILE"
           bash scripts/package-android-apk.sh target/release/apk/void.apk
           mkdir -p output
@@ -197,6 +258,7 @@ jobs:
   publish-master-release:
     name: Publish reusable Max platform binaries
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     needs: [master-macos, master-windows, master-linux, master-android]
     permissions:
       contents: write

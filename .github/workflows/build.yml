@@ -136,6 +136,7 @@ jobs:
     needs: validate-inputs
     if: ${{ inputs.build_macos && (inputs.macos_format == 'dmg' || inputs.macos_format == 'both') }}
     runs-on: macos-15
+    timeout-minutes: 30
     steps:
       - name: Fetch source snapshot without Git checkout overhead
         env:
@@ -193,6 +194,7 @@ jobs:
     needs: validate-inputs
     if: ${{ inputs.build_macos && (inputs.macos_format == 'pkg' || inputs.macos_format == 'both') }}
     runs-on: macos-15
+    timeout-minutes: 30
     steps:
       - name: Fetch source snapshot without Git checkout overhead
         env:
@@ -247,6 +249,7 @@ jobs:
     needs: validate-inputs
     if: ${{ inputs.build_windows && (inputs.windows_format == 'exe' || inputs.windows_format == 'both') }}
     runs-on: windows-2025
+    timeout-minutes: 30
     steps:
       - name: Fetch source snapshot without Git checkout overhead
         shell: pwsh
@@ -311,6 +314,7 @@ jobs:
     needs: validate-inputs
     if: ${{ inputs.build_windows && (inputs.windows_format == 'msi' || inputs.windows_format == 'both') }}
     runs-on: windows-2025
+    timeout-minutes: 30
     steps:
       - name: Fetch source snapshot without Git checkout overhead
         shell: pwsh
@@ -368,6 +372,7 @@ jobs:
     needs: validate-inputs
     if: ${{ inputs.build_linux && (inputs.linux_format == 'deb' || inputs.linux_format == 'both') }}
     runs-on: ubuntu-22.04
+    timeout-minutes: 30
     steps:
       - name: Fetch source snapshot without Git checkout overhead
         env:
@@ -420,6 +425,7 @@ jobs:
     needs: validate-inputs
     if: ${{ inputs.build_linux && (inputs.linux_format == 'appimage' || inputs.linux_format == 'both') }}
     runs-on: ubuntu-22.04
+    timeout-minutes: 30
     steps:
       - name: Fetch source snapshot without Git checkout overhead
         env:
@@ -537,6 +543,7 @@ jobs:
     needs: validate-inputs
     if: ${{ inputs.build_android && (inputs.android_format == 'apk' || inputs.android_format == 'both') }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       CARGO_APK_RELEASE_KEYSTORE_PASSWORD: android
     steps:
@@ -588,6 +595,7 @@ jobs:
     needs: validate-inputs
     if: ${{ inputs.build_android && (inputs.android_format == 'aab' || inputs.android_format == 'both') }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       CARGO_APK_RELEASE_KEYSTORE_PASSWORD: android
     steps:
