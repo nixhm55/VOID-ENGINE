@@ -581,6 +581,7 @@ impl DsdDecoder {
         self.dsf_block_pos = 0;
         self.dsf_block_valid = 0;
         self.dsd_samples_read = (clamped_offset / self.info.channels as u64) * 8;
+        self.dop_marker_toggle = false;
         self.stage1.reset();
         self.stage2.reset();
         Ok(())

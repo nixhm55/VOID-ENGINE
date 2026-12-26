@@ -625,6 +625,9 @@ internal sealed class DecoderSession : IDisposable
 {
     private const int DefaultSampleRate = 48000;
     private const int UpdateRate = 1024;
+    // -6 dB object-mix headroom so summed 16-object Dolby Atmos peaks & LFE hits
+    // stay spacious and natural without slamming into 0 dBFS.
+    private const float ObjectMixHeadroom = 0.5f;
 
     private static readonly object TempDirsLock = new();
     private static readonly HashSet<string> ActiveTempDirs = new(StringComparer.Ordinal);
@@ -1367,8 +1370,8 @@ internal sealed class DecoderSession : IDisposable
                 UpdateRate = UpdateRate,
                 MaximumSources = 128,
                 Range = 1000f,
-                Volume = _dialnormGain,
-                LFEVolume = _lfeGain,
+                Volume = _dialnormGain * ObjectMixHeadroom,
+                LFEVolume = _lfeGain * ObjectMixHeadroom,
                 Normalizer = 0f,
             };
 
@@ -1431,8 +1434,8 @@ internal sealed class DecoderSession : IDisposable
     private void ConfigureListener(Listener listener, Renderer renderer)
     {
         listener.DetachAllSources();
-        listener.Volume = _dialnormGain;
-        listener.LFEVolume = _lfeGain;
+        listener.Volume = _dialnormGain * ObjectMixHeadroom;
+        listener.LFEVolume = _lfeGain * ObjectMixHeadroom;
         ApplyStaticChannelLayout(_mode);
         listener.AttachSources(renderer.Objects);
     }
@@ -1536,11 +1539,28 @@ internal sealed class DecoderSession : IDisposable
         return wire;
     }
 
-    private static float SanitizeSample(float s)
+    /// <summary>
+    /// Transparent soft peak limiter: strictly linear for |s| &lt;= 0.92, then
+    /// smooth tanh knee asymptoting cleanly to 0.995 so summed 16-object transients
+    /// and LFE hits never hard-clip.
+    /// </summary>
+    internal static float SoftLimitSample(float s)
     {
         if (!float.IsFinite(s)) return 0.0f;
-        return Math.Clamp(s, -1.0f, 1.0f);
+        const float knee = 0.92f;
+        const float headroom = 0.075f;
+        float abs = MathF.Abs(s);
+        if (abs <= knee)
+        {
+            return s;
+        }
+        float sign = s < 0.0f ? -1.0f : 1.0f;
+        return sign * (knee + headroom * MathF.Tanh((abs - knee) / headroom));
     }
+
+    private static float SanitizeFinite(float s) => float.IsFinite(s) ? s : 0.0f;
+
+    private static float SanitizeSample(float s) => SoftLimitSample(s);
 
     private void EnsureScratchCapacity(int frames)
     {
@@ -1579,49 +1599,49 @@ internal sealed class DecoderSession : IDisposable
         for (int i = 0; i < frames; i++)
         {
             int s = i * ch;
-            float l = SanitizeSample(src[s]);
-            float r = ch > 1 ? SanitizeSample(src[s + 1]) : l;
+            float l = SanitizeFinite(src[s]);
+            float r = ch > 1 ? SanitizeFinite(src[s + 1]) : l;
 
             if (ch >= 3)
             {
-                float c = SanitizeSample(src[s + 2]) * centerGain;
+                float c = SanitizeFinite(src[s + 2]) * centerGain;
                 l += c;
                 r += c;
             }
             if (ch >= 4)
             {
-                float lfe = SanitizeSample(src[s + 3]) * lfeGain;
+                float lfe = SanitizeFinite(src[s + 3]) * lfeGain;
                 l += lfe;
                 r += lfe;
             }
             if (ch >= 6)
             {
-                float rl = SanitizeSample(src[s + 4]) * rearGain;
-                float rr = SanitizeSample(src[s + 5]) * rearGain;
+                float rl = SanitizeFinite(src[s + 4]) * rearGain;
+                float rr = SanitizeFinite(src[s + 5]) * rearGain;
                 l += rl + rr * crossFeed;
                 r += rr + rl * crossFeed;
             }
             if (ch >= 8)
             {
-                float sl = SanitizeSample(src[s + 6]) * sideGain;
-                float sr = SanitizeSample(src[s + 7]) * sideGain;
+                float sl = SanitizeFinite(src[s + 6]) * sideGain;
+                float sr = SanitizeFinite(src[s + 7]) * sideGain;
                 l += sl + sr * crossFeed;
                 r += sr + sl * crossFeed;
             }
             if (ch >= 10)
             {
-                l += SanitizeSample(src[s + 8]) * topFrontGain;
-                r += SanitizeSample(src[s + 9]) * topFrontGain;
+                l += SanitizeFinite(src[s + 8]) * topFrontGain;
+                r += SanitizeFinite(src[s + 9]) * topFrontGain;
             }
             if (ch >= 12)
             {
-                l += SanitizeSample(src[s + 10]) * topRearGain;
-                r += SanitizeSample(src[s + 11]) * topRearGain;
+                l += SanitizeFinite(src[s + 10]) * topRearGain;
+                r += SanitizeFinite(src[s + 11]) * topRearGain;
             }
 
             int d = (dstFrameOffset + i) * 2;
-            dst[d] = SanitizeSample(l);
-            dst[d + 1] = SanitizeSample(r);
+            dst[d] = SoftLimitSample(l);
+            dst[d + 1] = SoftLimitSample(r);
         }
     }
 
@@ -2026,8 +2046,22 @@ internal static class Program
                 return 1;
             }
 
+            // Verify soft peak limiter: strictly linear <= 0.92, smooth compression > 0.92 without hard clipping
+            float lin = DecoderSession.SoftLimitSample(0.75f);
+            float kneeEdge = DecoderSession.SoftLimitSample(-0.92f);
+            float soft1 = DecoderSession.SoftLimitSample(1.25f);
+            float soft2 = DecoderSession.SoftLimitSample(3.0f);
+            float nanOut = DecoderSession.SoftLimitSample(float.NaN);
+            if (lin != 0.75f || kneeEdge != -0.92f || nanOut != 0.0f
+                || !(soft1 > 0.92f && soft1 < soft2 && soft2 < 1.0f))
+            {
+                Console.Error.WriteLine(
+                    $"[cavern-sidecar] self-test FAILED: soft limiter check failed (lin={lin}, soft1={soft1}, soft2={soft2})");
+                return 1;
+            }
+
             Console.Error.WriteLine(
-                $"[cavern-sidecar] self-test OK: Cavern {Listener.Version}, verified stereo/binaural PCM, zero-ffmpeg Matroska TrueHD demux (no/Xiph/fixed/EBML lacing), and bundled truehdd resolution.");
+                $"[cavern-sidecar] self-test OK: Cavern {Listener.Version}, verified stereo/binaural PCM, -6 dB headroom + tanh soft limiter, zero-ffmpeg Matroska TrueHD demux, and bundled truehdd resolution.");
             return 0;
         }
         catch (Exception ex)

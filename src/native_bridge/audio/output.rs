@@ -7,9 +7,12 @@ use ringbuf::{
     HeapCons, HeapProd, HeapRb,
 };
 use serde::Serialize;
-use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc, Mutex,
+use std::{
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
 };
 
 /// Ring buffer duration (~1.8 seconds of stereo PCM) — keeps RAM under ~1.4 MiB
@@ -20,6 +23,32 @@ const RING_BUFFER_DEN: usize = 5;
 const STANDARD_RATES: &[u32] = &[
     44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000,
 ];
+
+/// Lock-free, callback-owned click/buzz-free envelope ramp state.
+/// - Pause/Stop: smooth 14 ms fade-out to pure `0.0` silence while keeping the
+///   CoreAudio stream running so DMA never repeats a stale buffer ("grrr" buzz).
+/// - Resume: smooth 10 ms fade-in from `0.0` to `1.0`.
+/// - Seek/Flush: quick 5 ms fade-out -> synchronous `consumer.clear()` -> smooth fade-in.
+struct CallbackRamp {
+    gain: f32,
+    fade_out_step: f32,
+    fade_in_step: f32,
+    seek_fade_step: f32,
+    silent_buffers: u32,
+}
+
+impl CallbackRamp {
+    fn new(sample_rate: u32) -> Self {
+        let sr = sample_rate.max(8_000) as f32;
+        Self {
+            gain: 0.0,
+            fade_out_step: (1.0 / (sr * 0.014)).clamp(0.0001, 0.05),
+            fade_in_step: (1.0 / (sr * 0.010)).clamp(0.0001, 0.05),
+            seek_fade_step: (1.0 / (sr * 0.005)).clamp(0.0002, 0.1),
+            silent_buffers: 0,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,7 +72,9 @@ pub(crate) struct AudioOutput {
     pub(crate) device_type: String,
     pub(crate) producer: HeapProd<f32>,
     pub(crate) playing: Arc<AtomicBool>,
-    pub(crate) flush_requested: Arc<AtomicBool>,
+    pub(crate) is_silent: Arc<AtomicBool>,
+    pub(crate) flush_target_gen: Arc<AtomicU64>,
+    pub(crate) flush_done_gen: Arc<AtomicU64>,
     pub(crate) played_frames: Arc<AtomicU64>,
     exclusive_requested: bool,
     #[cfg(target_os = "macos")]
@@ -143,7 +174,9 @@ impl AudioOutput {
         let (producer, consumer) = rb.split();
 
         let playing = Arc::new(AtomicBool::new(false));
-        let flush_requested = Arc::new(AtomicBool::new(false));
+        let is_silent = Arc::new(AtomicBool::new(true));
+        let flush_target_gen = Arc::new(AtomicU64::new(0));
+        let flush_done_gen = Arc::new(AtomicU64::new(0));
         let played_frames = Arc::new(AtomicU64::new(0));
 
         let stream = build_cpal_stream(
@@ -151,9 +184,12 @@ impl AudioOutput {
             &config,
             sample_format,
             out_channels,
+            actual_rate,
             consumer,
             Arc::clone(&playing),
-            Arc::clone(&flush_requested),
+            Arc::clone(&is_silent),
+            Arc::clone(&flush_target_gen),
+            Arc::clone(&flush_done_gen),
             Arc::clone(&played_frames),
         )?;
         stream
@@ -168,7 +204,9 @@ impl AudioOutput {
             device_type,
             producer,
             playing,
-            flush_requested,
+            is_silent,
+            flush_target_gen,
+            flush_done_gen,
             played_frames,
             exclusive_requested,
             hog_guard,
@@ -216,13 +254,33 @@ impl AudioOutput {
         self.producer.occupied_len() / 2
     }
 
-    /// Signals the audio callback to discard any queued pre-seek samples on the next tick.
-    pub(crate) fn request_flush(&self) {
-        self.flush_requested.store(true, Ordering::Release);
+    pub(crate) fn reset_played_frames(&self, frames: u64) {
+        self.played_frames.store(frames, Ordering::Release);
+    }
+
+    /// Applies a quick (~5 ms) click-free fade-out in the audio callback and
+    /// synchronously waits (up to 35 ms) until the callback has drained/cleared
+    /// all pre-seek samples from the ring buffer. Guarantees zero stale audio
+    /// plays after Seek and newly decoded post-seek audio is never wiped.
+    pub(crate) fn flush_with_fade(&self) {
+        let target = self.flush_target_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let deadline = Instant::now() + Duration::from_millis(35);
+        while self.flush_done_gen.load(Ordering::Acquire) < target
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Waits briefly for the callback fade-out to reach pure `0.0` silence.
+    fn wait_until_silent(&self, max_wait_ms: u64) {
+        let deadline = Instant::now() + Duration::from_millis(max_wait_ms);
+        while !self.is_silent.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     pub(crate) fn set_playing(&self, is_playing: bool) {
-        self.playing.store(is_playing, Ordering::Release);
         if is_playing {
             #[cfg(target_os = "macos")]
             if self.exclusive_requested {
@@ -231,8 +289,12 @@ impl AudioOutput {
                 }
             }
             let _ = self.stream.play();
+            self.playing.store(true, Ordering::Release);
         } else {
-            let _ = self.stream.pause();
+            // Smooth 14 ms fade-out to pure 0.0 silence; keep CoreAudio stream running
+            // outputting pure silence instead of hard-pausing mid-DMA buffer (eliminates "grrr").
+            self.playing.store(false, Ordering::Release);
+            self.wait_until_silent(45);
             // Always release CoreAudio Hog Mode on pause/stop so system audio is never muted.
             #[cfg(target_os = "macos")]
             if let Ok(mut guard) = self.hog_guard.lock() {
@@ -245,6 +307,7 @@ impl AudioOutput {
 impl Drop for AudioOutput {
     fn drop(&mut self) {
         self.playing.store(false, Ordering::Release);
+        self.wait_until_silent(45);
         let _ = self.stream.pause();
         #[cfg(target_os = "macos")]
         if let Ok(mut guard) = self.hog_guard.lock() {
@@ -469,14 +532,18 @@ fn build_cpal_stream(
     config: &StreamConfig,
     format: SampleFormat,
     out_channels: usize,
+    sample_rate: u32,
     mut consumer: HeapCons<f32>,
     playing: Arc<AtomicBool>,
-    flush_requested: Arc<AtomicBool>,
+    is_silent: Arc<AtomicBool>,
+    flush_target_gen: Arc<AtomicU64>,
+    flush_done_gen: Arc<AtomicU64>,
     played_frames: Arc<AtomicU64>,
 ) -> Result<Stream, String> {
     let err_fn = |err| {
         eprintln!("[void-audio] output stream error: {err}");
     };
+    let mut ramp = CallbackRamp::new(sample_rate);
 
     match format {
         SampleFormat::F32 => device
@@ -487,8 +554,11 @@ fn build_cpal_stream(
                         data,
                         out_channels,
                         &mut consumer,
+                        &mut ramp,
                         &playing,
-                        &flush_requested,
+                        &is_silent,
+                        &flush_target_gen,
+                        &flush_done_gen,
                         &played_frames,
                     );
                 },
@@ -504,8 +574,11 @@ fn build_cpal_stream(
                         data,
                         out_channels,
                         &mut consumer,
+                        &mut ramp,
                         &playing,
-                        &flush_requested,
+                        &is_silent,
+                        &flush_target_gen,
+                        &flush_done_gen,
                         &played_frames,
                     );
                 },
@@ -521,8 +594,11 @@ fn build_cpal_stream(
                         data,
                         out_channels,
                         &mut consumer,
+                        &mut ramp,
                         &playing,
-                        &flush_requested,
+                        &is_silent,
+                        &flush_target_gen,
+                        &flush_done_gen,
                         &played_frames,
                     );
                 },
@@ -534,25 +610,86 @@ fn build_cpal_stream(
     }
 }
 
+/// Computes the next stereo sample pair `(l, r)` for one output frame with lock-free,
+/// click-free pause/stop/seek fade-out and resume fade-in envelopes.
+#[inline(always)]
+fn next_ramped_stereo_frame(
+    consumer: &mut HeapCons<f32>,
+    ramp: &mut CallbackRamp,
+    want_play: bool,
+    pending_flush: Option<u64>,
+    flush_done_gen: &AtomicU64,
+) -> (f32, f32, bool) {
+    if let Some(target_gen) = pending_flush {
+        if ramp.gain > 0.0 {
+            let l = consumer.try_pop().unwrap_or(0.0);
+            let r = consumer.try_pop().unwrap_or(0.0);
+            ramp.gain = (ramp.gain - ramp.seek_fade_step).max(0.0);
+            let g = ramp.gain;
+            if g == 0.0 {
+                consumer.clear();
+                flush_done_gen.store(target_gen, Ordering::Release);
+            }
+            return (l * g, r * g, false);
+        }
+        consumer.clear();
+        flush_done_gen.store(target_gen, Ordering::Release);
+        return (0.0, 0.0, false);
+    }
+
+    if !want_play {
+        if ramp.gain > 0.0 {
+            let l = consumer.try_pop().unwrap_or(0.0);
+            let r = consumer.try_pop().unwrap_or(0.0);
+            ramp.gain = (ramp.gain - ramp.fade_out_step).max(0.0);
+            return (l * ramp.gain, r * ramp.gain, false);
+        }
+        return (0.0, 0.0, false);
+    }
+
+    let popped_l = consumer.try_pop();
+    let popped_r = consumer.try_pop();
+    let had_audio = popped_l.is_some();
+    let l = popped_l.unwrap_or(0.0);
+    let r = popped_r.unwrap_or(0.0);
+    if ramp.gain < 1.0 {
+        ramp.gain = (ramp.gain + ramp.fade_in_step).min(1.0);
+    }
+    (l * ramp.gain, r * ramp.gain, had_audio)
+}
+
 /// Strictly lock-free, zero-allocation real-time f32 audio callback.
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn fill_callback_f32(
     data: &mut [f32],
     out_channels: usize,
     consumer: &mut HeapCons<f32>,
+    ramp: &mut CallbackRamp,
     playing: &AtomicBool,
-    flush_requested: &AtomicBool,
+    is_silent: &AtomicBool,
+    flush_target_gen: &AtomicU64,
+    flush_done_gen: &AtomicU64,
     played_frames: &AtomicU64,
 ) {
-    if flush_requested.swap(false, Ordering::AcqRel) {
-        consumer.clear();
-    }
-    if !playing.load(Ordering::Acquire) {
+    let target_flush = flush_target_gen.load(Ordering::Acquire);
+    let mut pending_flush = (target_flush != flush_done_gen.load(Ordering::Relaxed)).then_some(target_flush);
+    let want_play = playing.load(Ordering::Acquire);
+
+    // Fast path: already paused and faded to pure 0.0 silence -> fill silence cleanly.
+    if pending_flush.is_none() && !want_play && ramp.gain == 0.0 {
         data.fill(0.0);
+        ramp.silent_buffers = ramp.silent_buffers.saturating_add(1);
+        if ramp.silent_buffers >= 1 {
+            is_silent.store(true, Ordering::Release);
+        }
         return;
     }
 
-    if out_channels == 2 {
+    // Fast path: steady-state stereo playback at unity gain -> direct ringbuf slice pop.
+    if pending_flush.is_none() && want_play && ramp.gain >= 1.0 && out_channels == 2 {
+        ramp.silent_buffers = 0;
+        is_silent.store(false, Ordering::Release);
         let popped = consumer.pop_slice(data);
         if popped < data.len() {
             data[popped..].fill(0.0);
@@ -561,10 +698,24 @@ fn fill_callback_f32(
         return;
     }
 
+    let mut flushed_this_tick = false;
     let mut frames_consumed = 0u64;
     for frame in data.chunks_exact_mut(out_channels) {
-        let l = consumer.try_pop().unwrap_or(0.0);
-        let r = consumer.try_pop().unwrap_or(0.0);
+        // Once a pending seek-flush clears the buffer, keep the rest of this tick at
+        // gain=0.0 so post-seek audio fades in cleanly from 0.0 on the next callback.
+        let (l, r, counted) = if pending_flush.is_some() {
+            let res = next_ramped_stereo_frame(consumer, ramp, false, pending_flush, flush_done_gen);
+            if flush_done_gen.load(Ordering::Relaxed) >= target_flush {
+                pending_flush = None;
+                flushed_this_tick = true;
+            }
+            res
+        } else if flushed_this_tick {
+            (0.0, 0.0, false)
+        } else {
+            next_ramped_stereo_frame(consumer, ramp, want_play, None, flush_done_gen)
+        };
+
         frame[0] = l;
         if out_channels > 1 {
             frame[1] = r;
@@ -572,73 +723,155 @@ fn fill_callback_f32(
         for extra in &mut frame[2..] {
             *extra = 0.0;
         }
-        frames_consumed += 1;
+        if counted {
+            frames_consumed += 1;
+        }
     }
-    played_frames.fetch_add(frames_consumed, Ordering::Relaxed);
+
+    if want_play && ramp.gain > 0.0 {
+        ramp.silent_buffers = 0;
+        is_silent.store(false, Ordering::Release);
+    } else if !want_play && ramp.gain == 0.0 {
+        ramp.silent_buffers = ramp.silent_buffers.saturating_add(1);
+        if ramp.silent_buffers >= 2 {
+            is_silent.store(true, Ordering::Release);
+        }
+    }
+    if frames_consumed > 0 {
+        played_frames.fetch_add(frames_consumed, Ordering::Relaxed);
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn fill_callback_i16(
     data: &mut [i16],
     out_channels: usize,
     consumer: &mut HeapCons<f32>,
+    ramp: &mut CallbackRamp,
     playing: &AtomicBool,
-    flush_requested: &AtomicBool,
+    is_silent: &AtomicBool,
+    flush_target_gen: &AtomicU64,
+    flush_done_gen: &AtomicU64,
     played_frames: &AtomicU64,
 ) {
-    if flush_requested.swap(false, Ordering::AcqRel) {
-        consumer.clear();
-    }
-    if !playing.load(Ordering::Acquire) {
+    let target_flush = flush_target_gen.load(Ordering::Acquire);
+    let mut pending_flush = (target_flush != flush_done_gen.load(Ordering::Relaxed)).then_some(target_flush);
+    let want_play = playing.load(Ordering::Acquire);
+
+    if pending_flush.is_none() && !want_play && ramp.gain == 0.0 {
         data.fill(0);
+        ramp.silent_buffers = ramp.silent_buffers.saturating_add(1);
+        if ramp.silent_buffers >= 1 {
+            is_silent.store(true, Ordering::Release);
+        }
         return;
     }
-    let mut frames = 0u64;
+
+    let mut flushed_this_tick = false;
+    let mut frames_consumed = 0u64;
     for frame in data.chunks_exact_mut(out_channels) {
-        let l = consumer.try_pop().unwrap_or(0.0).clamp(-1.0, 1.0);
-        let r = consumer.try_pop().unwrap_or(0.0).clamp(-1.0, 1.0);
-        frame[0] = (l * 32_767.0) as i16;
+        let (l, r, counted) = if pending_flush.is_some() {
+            let res = next_ramped_stereo_frame(consumer, ramp, false, pending_flush, flush_done_gen);
+            if flush_done_gen.load(Ordering::Relaxed) >= target_flush {
+                pending_flush = None;
+                flushed_this_tick = true;
+            }
+            res
+        } else if flushed_this_tick {
+            (0.0, 0.0, false)
+        } else {
+            next_ramped_stereo_frame(consumer, ramp, want_play, None, flush_done_gen)
+        };
+        frame[0] = (l.clamp(-1.0, 1.0) * 32_767.0) as i16;
         if out_channels > 1 {
-            frame[1] = (r * 32_767.0) as i16;
+            frame[1] = (r.clamp(-1.0, 1.0) * 32_767.0) as i16;
         }
         for extra in &mut frame[2..] {
             *extra = 0;
         }
-        frames += 1;
+        if counted {
+            frames_consumed += 1;
+        }
     }
-    played_frames.fetch_add(frames, Ordering::Relaxed);
+    if want_play && ramp.gain > 0.0 {
+        ramp.silent_buffers = 0;
+        is_silent.store(false, Ordering::Release);
+    } else if !want_play && ramp.gain == 0.0 {
+        ramp.silent_buffers = ramp.silent_buffers.saturating_add(1);
+        if ramp.silent_buffers >= 2 {
+            is_silent.store(true, Ordering::Release);
+        }
+    }
+    if frames_consumed > 0 {
+        played_frames.fetch_add(frames_consumed, Ordering::Relaxed);
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn fill_callback_i32(
     data: &mut [i32],
     out_channels: usize,
     consumer: &mut HeapCons<f32>,
+    ramp: &mut CallbackRamp,
     playing: &AtomicBool,
-    flush_requested: &AtomicBool,
+    is_silent: &AtomicBool,
+    flush_target_gen: &AtomicU64,
+    flush_done_gen: &AtomicU64,
     played_frames: &AtomicU64,
 ) {
-    if flush_requested.swap(false, Ordering::AcqRel) {
-        consumer.clear();
-    }
-    if !playing.load(Ordering::Acquire) {
+    let target_flush = flush_target_gen.load(Ordering::Acquire);
+    let mut pending_flush = (target_flush != flush_done_gen.load(Ordering::Relaxed)).then_some(target_flush);
+    let want_play = playing.load(Ordering::Acquire);
+
+    if pending_flush.is_none() && !want_play && ramp.gain == 0.0 {
         data.fill(0);
+        ramp.silent_buffers = ramp.silent_buffers.saturating_add(1);
+        if ramp.silent_buffers >= 1 {
+            is_silent.store(true, Ordering::Release);
+        }
         return;
     }
-    let mut frames = 0u64;
+
+    let mut flushed_this_tick = false;
+    let mut frames_consumed = 0u64;
     for frame in data.chunks_exact_mut(out_channels) {
-        let l = consumer.try_pop().unwrap_or(0.0).clamp(-1.0, 1.0);
-        let r = consumer.try_pop().unwrap_or(0.0).clamp(-1.0, 1.0);
-        frame[0] = (l * 2_147_483_647.0) as i32;
+        let (l, r, counted) = if pending_flush.is_some() {
+            let res = next_ramped_stereo_frame(consumer, ramp, false, pending_flush, flush_done_gen);
+            if flush_done_gen.load(Ordering::Relaxed) >= target_flush {
+                pending_flush = None;
+                flushed_this_tick = true;
+            }
+            res
+        } else if flushed_this_tick {
+            (0.0, 0.0, false)
+        } else {
+            next_ramped_stereo_frame(consumer, ramp, want_play, None, flush_done_gen)
+        };
+        frame[0] = (l.clamp(-1.0, 1.0) * 2_147_483_647.0) as i32;
         if out_channels > 1 {
-            frame[1] = (r * 2_147_483_647.0) as i32;
+            frame[1] = (r.clamp(-1.0, 1.0) * 2_147_483_647.0) as i32;
         }
         for extra in &mut frame[2..] {
             *extra = 0;
         }
-        frames += 1;
+        if counted {
+            frames_consumed += 1;
+        }
     }
-    played_frames.fetch_add(frames, Ordering::Relaxed);
+    if want_play && ramp.gain > 0.0 {
+        ramp.silent_buffers = 0;
+        is_silent.store(false, Ordering::Release);
+    } else if !want_play && ramp.gain == 0.0 {
+        ramp.silent_buffers = ramp.silent_buffers.saturating_add(1);
+        if ramp.silent_buffers >= 2 {
+            is_silent.store(true, Ordering::Release);
+        }
+    }
+    if frames_consumed > 0 {
+        played_frames.fetch_add(frames_consumed, Ordering::Relaxed);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1116,13 +1349,98 @@ mod tests {
         let (mut prod, mut cons) = rb.split();
         prod.push_slice(&[0.25, -0.25, 0.5, -0.5]);
 
+        let mut ramp = CallbackRamp::new(48_000);
+        ramp.gain = 1.0;
         let playing = AtomicBool::new(true);
-        let flush = AtomicBool::new(false);
+        let is_silent = AtomicBool::new(false);
+        let flush_target = AtomicU64::new(0);
+        let flush_done = AtomicU64::new(0);
         let played = AtomicU64::new(0);
         let mut out = [99.0f32; 8];
-        fill_callback_f32(&mut out, 2, &mut cons, &playing, &flush, &played);
+        fill_callback_f32(
+            &mut out,
+            2,
+            &mut cons,
+            &mut ramp,
+            &playing,
+            &is_silent,
+            &flush_target,
+            &flush_done,
+            &played,
+        );
         assert_eq!(out, [0.25, -0.25, 0.5, -0.5, 0.0, 0.0, 0.0, 0.0]);
         assert_eq!(played.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn pause_fade_out_reaches_pure_zero_without_discontinuity() {
+        let sr = 48_000u32;
+        let rb = HeapRb::<f32>::new(8192);
+        let (mut prod, mut cons) = rb.split();
+        // Feed steady DC +0.8/-0.8 so any click or discontinuity shows up immediately in adjacent deltas.
+        let mut signal = vec![0.0f32; 4096];
+        for i in 0..2048 {
+            signal[i * 2] = 0.8;
+            signal[i * 2 + 1] = -0.8;
+        }
+        prod.push_slice(&signal);
+
+        let mut ramp = CallbackRamp::new(sr);
+        ramp.gain = 1.0;
+        let playing = AtomicBool::new(false);
+        let is_silent = AtomicBool::new(false);
+        let flush_target = AtomicU64::new(0);
+        let flush_done = AtomicU64::new(0);
+        let played = AtomicU64::new(0);
+
+        // Render 4 x 256-frame callbacks (~21.3 ms > 14 ms fade-out).
+        let mut rendered_l = Vec::new();
+        for _ in 0..4 {
+            let mut buf = [99.0f32; 512];
+            fill_callback_f32(
+                &mut buf,
+                2,
+                &mut cons,
+                &mut ramp,
+                &playing,
+                &is_silent,
+                &flush_target,
+                &flush_done,
+                &played,
+            );
+            for f in buf.chunks_exact(2) {
+                rendered_l.push(f[0]);
+            }
+        }
+
+        // Starts smoothly near 0.8, monotonically decreases without cliff jumps, reaches exact 0.0.
+        assert!(rendered_l[0] > 0.75, "expected smooth fade start, got {}", rendered_l[0]);
+        for pair in rendered_l.windows(2) {
+            let step = (pair[0] - pair[1]).abs();
+            assert!(step <= 0.005, "discontinuity detected during pause fade-out: step={step}");
+            assert!(pair[1] <= pair[0] + 1e-6, "fade-out must be monotonic");
+        }
+        assert_eq!(*rendered_l.last().unwrap(), 0.0);
+        assert!(rendered_l[800..].iter().all(|&v| v == 0.0));
+        assert!(is_silent.load(Ordering::Acquire));
+
+        // Verify seek flush clears queued samples cleanly and updates flush_done_gen.
+        flush_target.store(1, Ordering::Release);
+        let mut flush_buf = [99.0f32; 128];
+        fill_callback_f32(
+            &mut flush_buf,
+            2,
+            &mut cons,
+            &mut ramp,
+            &playing,
+            &is_silent,
+            &flush_target,
+            &flush_done,
+            &played,
+        );
+        assert_eq!(flush_done.load(Ordering::Acquire), 1);
+        assert_eq!(cons.occupied_len(), 0);
+        assert!(flush_buf.iter().all(|&v| v == 0.0));
     }
 
     #[test]

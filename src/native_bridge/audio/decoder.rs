@@ -600,25 +600,30 @@ impl SymphoniaDecoder {
         let secs = clamped.trunc() as u64;
         let frac = clamped.fract();
         let valid_tb = self.container_time_base.filter(|tb| tb.denom >= 1_000);
-        let seek_to = if valid_tb.is_some() {
-            SeekTo::Time {
-                time: Time::new(secs, frac),
-                track_id: Some(self.track_id),
-            }
-        } else {
-            SeekTo::TimeStamp {
-                ts: (clamped * self.sample_rate as f64).round() as u64,
-                track_id: self.track_id,
+        let make_seek_to = || {
+            if valid_tb.is_some() {
+                SeekTo::Time {
+                    time: Time::new(secs, frac),
+                    track_id: Some(self.track_id),
+                }
+            } else {
+                SeekTo::TimeStamp {
+                    ts: (clamped * self.sample_rate as f64).round() as u64,
+                    track_id: self.track_id,
+                }
             }
         };
         let seeked = self
             .format
-            .seek(SeekMode::Coarse, seek_to)
+            .seek(SeekMode::Accurate, make_seek_to())
+            .or_else(|_| self.format.seek(SeekMode::Coarse, make_seek_to()))
             .map_err(|e| io::Error::other(format!("Seek failed: {e}")))?;
         self.decoder.reset();
         self.leftover.clear();
         self.leftover_pos = 0;
-        self.decoded_frames = if let Some(tb) = valid_tb {
+        self.decoded_frames = if clamped <= 0.001 && seeked.actual_ts == 0 {
+            0
+        } else if let Some(tb) = valid_tb {
             let actual_time = tb.calc_time(seeked.actual_ts);
             let actual_sec = actual_time.seconds as f64 + actual_time.frac;
             (actual_sec * self.sample_rate as f64).round() as u64
@@ -1068,5 +1073,187 @@ mod tests {
             buf.extend_from_slice(&s.to_le_bytes());
         }
         buf
+    }
+
+    fn build_pcm_int_wav(sample_rate: u32, channels: u16, bits: u16, raw_data: &[u8]) -> Vec<u8> {
+        let data_bytes = raw_data.len() as u32;
+        let block_align = channels * (bits / 8);
+        let byte_rate = sample_rate * block_align as u32;
+        let riff_size = 4 + (8 + 16) + (8 + data_bytes);
+        let mut buf = Vec::with_capacity((riff_size + 8) as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&riff_size.to_le_bytes());
+        buf.extend_from_slice(b"WAVE");
+        buf.extend_from_slice(b"fmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes()); // WAVE_FORMAT_PCM
+        buf.extend_from_slice(&channels.to_le_bytes());
+        buf.extend_from_slice(&sample_rate.to_le_bytes());
+        buf.extend_from_slice(&byte_rate.to_le_bytes());
+        buf.extend_from_slice(&block_align.to_le_bytes());
+        buf.extend_from_slice(&bits.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_bytes.to_le_bytes());
+        buf.extend_from_slice(raw_data);
+        buf
+    }
+
+    #[test]
+    fn seek_to_zero_from_mid_track_flushes_and_resets_position_accurately() {
+        let sr = 44_100u32;
+        let total_frames = sr as usize * 2; // 2.0 seconds
+        let mut raw = Vec::with_capacity(total_frames * 4);
+        for i in 0..total_frames {
+            // Distinct amplitude in first half (+0.25) vs second half (+0.75)
+            let sample: i16 = if i < sr as usize { 8_192 } else { 24_576 };
+            raw.extend_from_slice(&sample.to_le_bytes());
+            raw.extend_from_slice(&(-sample).to_le_bytes());
+        }
+
+        let wav = build_pcm_int_wav(sr, 2, 16, &raw);
+        let tmp = std::env::temp_dir().join(format!("void-seek0-{}.wav", std::process::id()));
+        std::fs::write(&tmp, &wav).unwrap();
+
+        let spec = StreamSpec {
+            source: tmp.to_string_lossy().into_owned(),
+            headers: std::collections::HashMap::new(),
+            cache_limit_bytes: DEFAULT_STREAM_CACHE_BYTES,
+        };
+        let stream = AudioStream::open(&spec, None).unwrap();
+        let (mut dec, _) = SymphoniaDecoder::open(stream, &spec.source).unwrap();
+
+        // Advance well past 1.0s into the second half (+0.75 region)
+        let mut buf = vec![0.0f32; 4096 * 2];
+        while dec.position_sec() < 1.2 {
+            let n = dec.decode_frames(&mut buf).unwrap();
+            assert!(n > 0);
+        }
+        assert!(dec.position_sec() >= 1.2);
+        assert!((buf[0] - 0.75).abs() < 0.01, "expected mid-track sample ~0.75, got {}", buf[0]);
+
+        // Seek back to 0.0s: position_sec must reset to 0.0 and next audio must be first-half (+0.25)
+        dec.seek_sec(0.0).unwrap();
+        assert!(dec.position_sec() < 1e-4, "expected position_sec == 0.0, got {}", dec.position_sec());
+
+        let mut after_seek = vec![0.0f32; 512 * 2];
+        let n = dec.decode_frames(&mut after_seek).unwrap();
+        assert_eq!(n, 512);
+        assert!(
+            (after_seek[0] - 0.25).abs() < 0.001,
+            "expected beginning-of-track sample ~0.25 after seek(0.0), got {}",
+            after_seek[0]
+        );
+        assert!(
+            (after_seek[1] + 0.25).abs() < 0.001,
+            "expected beginning-of-track R sample ~-0.25 after seek(0.0), got {}",
+            after_seek[1]
+        );
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn lossless_16bit_and_24bit_passthrough_preserves_exact_amplitude_without_resampling() {
+        use crate::native_bridge::audio::dsp::{DspChain, StereoResampler};
+
+        // 1. 16-bit / 44.1 kHz Lossless stereo WAV
+        let sr16 = 44_100u32;
+        let expected16: [(i16, i16); 4] = [
+            (0, 0),
+            (16_384, -16_384),   // +0.5 / -0.5
+            (32_767, -32_768),   // full scale without clipping
+            (24_576, -8_192),    // +0.75 / -0.25
+        ];
+        let mut raw16 = Vec::new();
+        for &(l, r) in &expected16 {
+            raw16.extend_from_slice(&l.to_le_bytes());
+            raw16.extend_from_slice(&r.to_le_bytes());
+        }
+        let wav16 = build_pcm_int_wav(sr16, 2, 16, &raw16);
+        let tmp16 = std::env::temp_dir().join(format!("void-pcm16-{}.wav", std::process::id()));
+        std::fs::write(&tmp16, &wav16).unwrap();
+
+        let spec16 = StreamSpec {
+            source: tmp16.to_string_lossy().into_owned(),
+            headers: std::collections::HashMap::new(),
+            cache_limit_bytes: DEFAULT_STREAM_CACHE_BYTES,
+        };
+        let (mut dec16, info16) =
+            SymphoniaDecoder::open(AudioStream::open(&spec16, None).unwrap(), &spec16.source)
+                .unwrap();
+        assert_eq!(info16.sample_rate, sr16);
+        assert_eq!(info16.bit_depth, 16);
+        let resampler16 = StereoResampler::new(info16.output_sample_rate, sr16);
+        assert!(!resampler16.is_active(), "16-bit/44.1k should bypass resampler when rates match");
+        let mut dsp16 = DspChain::new(sr16);
+        let mut out16 = vec![0.0f32; expected16.len() * 2];
+        assert_eq!(dec16.decode_frames(&mut out16).unwrap(), expected16.len());
+        dsp16.process_interleaved_stereo(&mut out16);
+        for (i, &(l_i, r_i)) in expected16.iter().enumerate() {
+            let exp_l = l_i as f32 / 32_768.0;
+            let exp_r = r_i as f32 / 32_768.0;
+            assert!(
+                (out16[i * 2] - exp_l).abs() < 1e-4,
+                "16-bit L frame {i}: expected {exp_l}, got {}",
+                out16[i * 2]
+            );
+            assert!(
+                (out16[i * 2 + 1] - exp_r).abs() < 1e-4,
+                "16-bit R frame {i}: expected {exp_r}, got {}",
+                out16[i * 2 + 1]
+            );
+        }
+        let _ = std::fs::remove_file(&tmp16);
+
+        // 2. 24-bit / 96 kHz Hi-Res Lossless stereo WAV
+        let sr24 = 96_000u32;
+        let expected24: [(i32, i32); 4] = [
+            (0, 0),
+            (4_194_304, -4_194_304),   // +0.5 / -0.5
+            (8_388_607, -8_388_608),   // full-scale 24-bit without limiter compression
+            (6_291_456, -2_097_152),   // +0.75 / -0.25
+        ];
+        let mut raw24 = Vec::new();
+        for &(l, r) in &expected24 {
+            let lb = l.to_le_bytes();
+            let rb = r.to_le_bytes();
+            raw24.extend_from_slice(&lb[0..3]);
+            raw24.extend_from_slice(&rb[0..3]);
+        }
+        let wav24 = build_pcm_int_wav(sr24, 2, 24, &raw24);
+        let tmp24 = std::env::temp_dir().join(format!("void-pcm24-{}.wav", std::process::id()));
+        std::fs::write(&tmp24, &wav24).unwrap();
+
+        let spec24 = StreamSpec {
+            source: tmp24.to_string_lossy().into_owned(),
+            headers: std::collections::HashMap::new(),
+            cache_limit_bytes: DEFAULT_STREAM_CACHE_BYTES,
+        };
+        let (mut dec24, info24) =
+            SymphoniaDecoder::open(AudioStream::open(&spec24, None).unwrap(), &spec24.source)
+                .unwrap();
+        assert_eq!(info24.sample_rate, sr24);
+        assert_eq!(info24.bit_depth, 24);
+        let resampler24 = StereoResampler::new(info24.output_sample_rate, sr24);
+        assert!(!resampler24.is_active(), "24-bit/96k should bypass resampler when rates match");
+        let mut dsp24 = DspChain::new(sr24);
+        let mut out24 = vec![0.0f32; expected24.len() * 2];
+        assert_eq!(dec24.decode_frames(&mut out24).unwrap(), expected24.len());
+        dsp24.process_interleaved_stereo(&mut out24);
+        for (i, &(l_i, r_i)) in expected24.iter().enumerate() {
+            let exp_l = l_i as f32 / 8_388_608.0;
+            let exp_r = r_i as f32 / 8_388_608.0;
+            assert!(
+                (out24[i * 2] - exp_l).abs() < 1e-6,
+                "24-bit L frame {i}: expected {exp_l}, got {}",
+                out24[i * 2]
+            );
+            assert!(
+                (out24[i * 2 + 1] - exp_r).abs() < 1e-6,
+                "24-bit R frame {i}: expected {exp_r}, got {}",
+                out24[i * 2 + 1]
+            );
+        }
+        let _ = std::fs::remove_file(&tmp24);
     }
 }

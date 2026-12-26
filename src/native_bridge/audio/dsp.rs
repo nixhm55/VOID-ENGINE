@@ -122,8 +122,10 @@ impl DspChain {
             target_lufs: -14.0,
             track_lufs: -14.0,
             loudness_gain: 1.0,
-            limiter_enabled: true,
-            limiter_ceiling: 0.9885, // -0.1 dBTP ceiling
+            // Default OFF so full-scale Lossless FLAC/ALAC/WAV masters stay 100% transparent
+            // and uncolored unless the user explicitly enables the limiter.
+            limiter_enabled: false,
+            limiter_ceiling: 0.9885, // -0.1 dBTP ceiling when enabled
             limiter_env: 1.0,
             limiter_attack: 0.0,
             limiter_release: 0.0,
@@ -194,8 +196,17 @@ impl DspChain {
     }
 
     /// Processes interleaved stereo `[L, R, L, R, ...]` in-place with zero allocations.
+    /// When flat (no EQ, no loudness norm, no limiter, unity volume, no active fade),
+    /// returns immediately without touching a single sample (bit-exact passthrough).
     pub(crate) fn process_interleaved_stereo(&mut self, samples: &mut [f32]) {
-        if self.bypass {
+        if self.bypass
+            || (self.eq_count == 0
+                && !self.loudness_enabled
+                && !self.limiter_enabled
+                && (self.current_volume - 1.0).abs() < 1e-6
+                && (self.target_volume - 1.0).abs() < 1e-6
+                && self.fade_remaining == 0)
+        {
             return;
         }
 
@@ -589,6 +600,15 @@ mod tests {
         let mut buf = original.clone();
         dsp.process_interleaved_stereo(&mut buf);
         assert_eq!(buf, original);
+    }
+
+    #[test]
+    fn default_dsp_chain_is_bit_exact_for_full_scale_lossless() {
+        let mut dsp = DspChain::new(44_100);
+        let original = vec![1.0f32, -1.0, 0.9999695, -0.9999695, 0.5, -0.25];
+        let mut buf = original.clone();
+        dsp.process_interleaved_stereo(&mut buf);
+        assert_eq!(buf, original, "Default Lossless DSP path must not color or limit full-scale PCM");
     }
 
     #[test]

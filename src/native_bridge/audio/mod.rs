@@ -227,6 +227,7 @@ struct WorkerState {
     proxy: Option<EventLoopProxy<UserEvent>>,
     last_telemetry: Instant,
     last_device_check: Instant,
+    seek_generation: u64,
     decode_buf: Vec<f32>,
     resample_buf: Vec<f32>,
 }
@@ -543,6 +544,7 @@ fn run_worker(rx: Receiver<EngineCommand>, snapshot: Arc<Mutex<EngineSnapshot>>)
         proxy: None,
         last_telemetry: Instant::now(),
         last_device_check: Instant::now(),
+        seek_generation: 0,
         decode_buf: vec![0.0f32; DECODE_CHUNK_FRAMES * 2],
         resample_buf: Vec::with_capacity(DECODE_CHUNK_FRAMES * 4),
     };
@@ -619,8 +621,12 @@ fn run_worker(rx: Receiver<EngineCommand>, snapshot: Arc<Mutex<EngineSnapshot>>)
                                 raw_floats
                             };
                             if out_floats > 0 {
+                                let gen_before = st.seek_generation;
                                 let mut offset = 0;
-                                while offset < out_floats && st.playing {
+                                while offset < out_floats
+                                    && st.playing
+                                    && st.seek_generation == gen_before
+                                {
                                     let pushed = if let Some(out) = st.output.as_mut() {
                                         let slice = if st.resampler.is_active() {
                                             &st.resample_buf[offset..out_floats]
@@ -639,7 +645,10 @@ fn run_worker(rx: Receiver<EngineCommand>, snapshot: Arc<Mutex<EngineSnapshot>>)
                                             if !handle_command(cmd, &mut st, &snapshot) {
                                                 return;
                                             }
-                                            break;
+                                            // If Seek/Play/Stop ran, discard remaining pre-seek samples.
+                                            if st.seek_generation != gen_before {
+                                                break;
+                                            }
                                         }
                                         std::thread::sleep(Duration::from_millis(4));
                                     }
@@ -750,6 +759,7 @@ fn handle_command(
             start_sec,
             proxy,
         } => {
+            st.seek_generation = st.seek_generation.wrapping_add(1);
             st.origin = Some(origin);
             st.proxy = Some(proxy);
             open_track(st, snapshot, source, track_id, headers, start_sec, true);
@@ -784,6 +794,7 @@ fn handle_command(
             }
         }
         EngineCommand::Stop => {
+            st.seek_generation = st.seek_generation.wrapping_add(1);
             stop_active_playback(st);
             st.track_info = None;
             st.source = None;
@@ -797,39 +808,61 @@ fn handle_command(
             emit_state_change(st, "idle");
         }
         EngineCommand::Seek(sec) => {
+            st.seek_generation = st.seek_generation.wrapping_add(1);
+            let clamped = if let Some(dur) = st.track_info.as_ref().and_then(|i| i.duration_sec) {
+                sec.clamp(0.0, dur)
+            } else {
+                sec.max(0.0)
+            };
             if let Some(na) = st.native_atmos.as_mut() {
-                let clamped = if let Some(dur) = st.track_info.as_ref().and_then(|i| i.duration_sec)
-                {
-                    sec.clamp(0.0, dur)
-                } else {
-                    sec.max(0.0)
-                };
                 if na.seek(clamped) {
                     st.eof_reached = false;
                     st.last_telemetry = Instant::now();
                     let state_label = if st.playing { "playing" } else { "paused" };
-                    let pos = na.position_sec().max(0.0);
                     if let Ok(mut snap) = snapshot.lock() {
-                        snap.position = pos;
-                        snap.position_sec = pos;
+                        snap.position = clamped;
+                        snap.position_sec = clamped;
                     }
-                    emit_progress_at(st, snapshot, state_label, pos);
+                    emit_state_change_at(st, state_label, clamped);
+                    emit_progress_at(st, snapshot, state_label, clamped);
                 }
-            } else if let Some(dec) = st.decoder.as_mut() {
-                if dec.seek_sec(sec).is_ok() {
-                    if let Some(out) = &st.output {
-                        out.request_flush();
+            } else if st.decoder.is_some() {
+                // Synchronously fade-out (~5 ms) and drain/clear all pre-seek audio
+                // from the ring buffer BEFORE seeking and decoding post-seek audio.
+                if let Some(out) = &st.output {
+                    out.flush_with_fade();
+                }
+                let seek_res = st.decoder.as_mut().unwrap().seek_sec(clamped);
+                if seek_res.is_err() {
+                    // Guaranteed fallback: reopen the track at `clamped` if the demuxer
+                    // refused an in-place seek so the slider never gets stuck mid-track.
+                    if let Some(source) = st.source.clone() {
+                        let was_playing = st.playing;
+                        let track_id = st.track_id.clone();
+                        let headers = st.last_headers.clone();
+                        open_track(st, snapshot, source, track_id, headers, clamped, was_playing);
+                        return true;
                     }
+                } else {
                     st.resampler.reset();
-                    st.eof_reached = false;
+                    st.dsp.reset_states();
                     st.dsp.trigger_fade_in();
+                    st.eof_reached = false;
                     st.last_telemetry = Instant::now();
                     let state_label = if st.playing { "playing" } else { "paused" };
-                    let pos = dec.position_sec();
+                    let pos = st
+                        .decoder
+                        .as_ref()
+                        .map(|d| d.position_sec())
+                        .unwrap_or(clamped);
+                    if let Some(out) = &st.output {
+                        out.reset_played_frames((pos * out.sample_rate as f64).round() as u64);
+                    }
                     if let Ok(mut snap) = snapshot.lock() {
                         snap.position = pos;
                         snap.position_sec = pos;
                     }
+                    emit_state_change_at(st, state_label, pos);
                     emit_progress_at(st, snapshot, state_label, pos);
                 }
             }
@@ -989,6 +1022,10 @@ fn sync_snapshot(
 
 fn emit_state_change(st: &WorkerState, state_label: &'static str) {
     let pos = current_position_sec(st);
+    emit_state_change_at(st, state_label, pos);
+}
+
+fn emit_state_change_at(st: &WorkerState, state_label: &'static str, pos: f64) {
     let dur = st.track_info.as_ref().and_then(|i| i.duration_sec);
     emit_event(
         st,
