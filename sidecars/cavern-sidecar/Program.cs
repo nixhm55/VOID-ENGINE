@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Text;
 using Cavern;
 using Cavern.Format;
@@ -42,11 +43,20 @@ internal sealed class DecoderSession : IDisposable
     private const int DefaultSampleRate = 48000;
     private const int UpdateRate = 1024;
 
+    private static readonly object TempDirsLock = new();
+    private static readonly HashSet<string> ActiveTempDirs = new(StringComparer.Ordinal);
+
+    static DecoderSession()
+    {
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => CleanupAllTempDirs();
+    }
+
     private AudioReader? _reader;
     private Renderer? _renderer;
     private Listener? _listener;
     private Stream? _ownedStream;
     private string? _tempChunkPath;
+    private string? _tempWorkDir;
 
     private RenderMode _mode = RenderMode.Binaural;
     private float _lfeGain = 1.0f;
@@ -79,46 +89,421 @@ internal sealed class DecoderSession : IDisposable
             throw new FileNotFoundException($"Audio file not found: {path}", path);
         }
 
-        var (reader, ownedStream) = OpenReaderForPath(path);
-        return InitializeReader(reader, ownedStream: ownedStream, tempPath: null);
+        if (IsTrueHdSourcePath(path))
+        {
+            return OpenTrueHdViaTruehdd(path, extraTempFile: null);
+        }
+
+        AudioReader reader = AudioReader.Open(path);
+        if (reader is MeridianLosslessPackingReader)
+        {
+            reader.Dispose();
+            return OpenTrueHdViaTruehdd(path, extraTempFile: null);
+        }
+
+        try
+        {
+            return InitializeReader(reader, ownedStream: null, tempPath: null, tempWorkDir: null);
+        }
+        catch (NotImplementedException)
+        {
+            return OpenTrueHdViaTruehdd(path, extraTempFile: null);
+        }
     }
 
-    private static (AudioReader Reader, Stream? OwnedStream) OpenReaderForPath(string path)
+    private static bool IsTrueHdSourcePath(string path)
     {
         string ext = Path.GetExtension(path);
-        bool isRawTrueHdExt = ext.Equals(".thd", StringComparison.OrdinalIgnoreCase)
-            || ext.Equals(".mlp", StringComparison.OrdinalIgnoreCase);
-
-        if (isRawTrueHdExt || FileStartsWithTrueHdSync(path))
+        if (ext.Equals(".thd", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".mlp", StringComparison.OrdinalIgnoreCase))
         {
-            var fs = new FileStream(
-                path,
-                FileMode.Open,
-                FileAccess.Read,
-                FileShare.Read,
-                bufferSize: 64 * 1024,
-                FileOptions.SequentialScan);
+            return true;
+        }
+        if (FileStartsWithTrueHdSync(path))
+        {
+            return true;
+        }
+        return MatroskaContainsTrueHd(path);
+    }
+
+    private static bool MatroskaContainsTrueHd(string path)
+    {
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            int cap = (int)Math.Min(fs.Length, 256 * 1024);
+            if (cap < 16) return false;
+            byte[] buf = new byte[cap];
+            int n = fs.Read(buf, 0, cap);
+            if (n < 16) return false;
+            bool isEbml = buf[0] == 0x1A && buf[1] == 0x45 && buf[2] == 0xDF && buf[3] == 0xA3;
+            if (!isEbml) return false;
+            var span = buf.AsSpan(0, n);
+            return span.IndexOf("A_TRUEHD"u8) >= 0 || span.IndexOf("A_MLP"u8) >= 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private (int SampleRate, ushort Channels, bool HasObjects, ushort ObjectCount, long TotalSamples) OpenTrueHdViaTruehdd(
+        string sourcePath,
+        string? extraTempFile)
+    {
+        string truehddPath = ResolveTruehddPath()
+            ?? throw new InvalidOperationException(
+                "Dolby TrueHD Atmos playback requires 'truehdd' (install via: cargo install truehdd)");
+
+        string workDir = CreateTempWorkDir();
+        try
+        {
+            string ext = Path.GetExtension(sourcePath);
+            bool isRawTrueHd = ext.Equals(".thd", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".mlp", StringComparison.OrdinalIgnoreCase)
+                || FileStartsWithTrueHdSync(sourcePath);
+
+            string rawThdPath;
+            if (isRawTrueHd)
+            {
+                rawThdPath = sourcePath;
+            }
+            else
+            {
+                rawThdPath = Path.Combine(workDir, "input.thd");
+                ExtractTrueHdElementaryStream(sourcePath, rawThdPath);
+            }
+
+            string masterPrefix = Path.Combine(workDir, "master");
+            RunTruehddDecode(truehddPath, rawThdPath, masterPrefix);
+
+            string decodedPath = FindDecodedTrueHdOutput(workDir);
+            AudioReader reader = AudioReader.Open(decodedPath);
+            return InitializeReader(reader, ownedStream: null, tempPath: extraTempFile, tempWorkDir: workDir);
+        }
+        catch
+        {
+            TryDeleteDirectory(workDir);
+            TryDeleteFile(extraTempFile);
+            throw;
+        }
+    }
+
+    private static string? ResolveTruehddPath()
+    {
+        string[] sidecarNames = OperatingSystem.IsWindows()
+            ? new[] { "truehdd.exe", "truehdd" }
+            : new[] { "truehdd", "truehdd-aarch64-apple-darwin", "truehdd-x86_64-apple-darwin", "truehdd.exe" };
+
+        var searchDirs = new List<string>();
+        string? processDir = Path.GetDirectoryName(Environment.ProcessPath);
+        if (!string.IsNullOrEmpty(processDir)) searchDirs.Add(processDir);
+        if (!string.IsNullOrEmpty(AppContext.BaseDirectory)) searchDirs.Add(AppContext.BaseDirectory);
+
+        foreach (string dir in searchDirs)
+        {
+            foreach (string name in sidecarNames)
+            {
+                string candidate = Path.Combine(dir, name);
+                if (File.Exists(candidate)) return candidate;
+            }
+        }
+
+        string exeName = OperatingSystem.IsWindows() ? "truehdd.exe" : "truehdd";
+        string? home = Environment.GetEnvironmentVariable("HOME");
+        if (string.IsNullOrEmpty(home))
+        {
+            home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        }
+        if (!string.IsNullOrEmpty(home))
+        {
+            string cargoBin = Path.Combine(home, ".cargo", "bin", exeName);
+            if (File.Exists(cargoBin)) return cargoBin;
+        }
+
+        if (!OperatingSystem.IsWindows())
+        {
+            foreach (string standardPath in new[] { "/opt/homebrew/bin/truehdd", "/usr/local/bin/truehdd" })
+            {
+                if (File.Exists(standardPath)) return standardPath;
+            }
+        }
+
+        return FindExecutableOnPath(exeName);
+    }
+
+    private static string? ResolveFfmpegPath()
+    {
+        string exeName = OperatingSystem.IsWindows() ? "ffmpeg.exe" : "ffmpeg";
+        string? processDir = Path.GetDirectoryName(Environment.ProcessPath);
+        if (!string.IsNullOrEmpty(processDir))
+        {
+            string local = Path.Combine(processDir, exeName);
+            if (File.Exists(local)) return local;
+        }
+        if (!OperatingSystem.IsWindows())
+        {
+            foreach (string standardPath in new[] { "/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg" })
+            {
+                if (File.Exists(standardPath)) return standardPath;
+            }
+        }
+        return FindExecutableOnPath(exeName);
+    }
+
+    private static string? FindExecutableOnPath(string exeName)
+    {
+        string? pathEnv = Environment.GetEnvironmentVariable("PATH");
+        if (string.IsNullOrEmpty(pathEnv)) return null;
+        foreach (string dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
             try
             {
-                return (new MeridianLosslessPackingReader(fs), fs);
+                string candidate = Path.Combine(dir.Trim(), exeName);
+                if (File.Exists(candidate)) return candidate;
             }
             catch
             {
-                fs.Dispose();
-                throw;
+                // Ignore malformed PATH entries
             }
         }
-
-        return (AudioReader.Open(path), null);
+        return null;
     }
 
-    private static AudioReader OpenReaderForStream(Stream stream)
+    private static void ExtractTrueHdElementaryStream(string containerPath, string outputThdPath)
     {
-        if (StreamStartsWithTrueHdSync(stream))
+        var sw = Stopwatch.StartNew();
+        bool extracted = false;
+        try
         {
-            return new MeridianLosslessPackingReader(stream);
+            using AudioReader containerReader = AudioReader.Open(containerPath);
+            if (containerReader is AudioTrackReader trackReader)
+            {
+                var container = trackReader.Source;
+                var track = container?.GetMainAudioTrack();
+                if (container is not null && track is not null)
+                {
+                    try { container.Seek(0); } catch { /* ignore */ }
+                    using var outFs = new FileStream(
+                        outputThdPath,
+                        FileMode.Create,
+                        FileAccess.Write,
+                        FileShare.None,
+                        bufferSize: 256 * 1024,
+                        FileOptions.SequentialScan);
+                    while (track.IsNextBlockAvailable())
+                    {
+                        byte[] block = track.ReadNextBlock();
+                        if (block is { Length: > 0 })
+                        {
+                            outFs.Write(block, 0, block.Length);
+                        }
+                    }
+                    outFs.Flush();
+                    extracted = outFs.Length > 0;
+                }
+            }
         }
-        return AudioReader.Open(stream);
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[cavern-sidecar] Cavern Matroska demux fallback to ffmpeg: {ex.Message}");
+            extracted = false;
+        }
+
+        if (extracted && FileContainsTrueHdSync(outputThdPath))
+        {
+            Console.Error.WriteLine(
+                $"[cavern-sidecar] extracted raw TrueHD stream ({new FileInfo(outputThdPath).Length} bytes) in {sw.ElapsedMilliseconds}ms");
+            return;
+        }
+
+        TryDeleteFile(outputThdPath);
+        string ffmpegPath = ResolveFfmpegPath()
+            ?? throw new InvalidOperationException(
+                "Failed to extract TrueHD elementary stream from Matroska container and 'ffmpeg' was not found.");
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = ffmpegPath,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+        };
+        psi.ArgumentList.Add("-y");
+        psi.ArgumentList.Add("-v");
+        psi.ArgumentList.Add("error");
+        psi.ArgumentList.Add("-i");
+        psi.ArgumentList.Add(containerPath);
+        psi.ArgumentList.Add("-map");
+        psi.ArgumentList.Add("0:a:0");
+        psi.ArgumentList.Add("-c:a");
+        psi.ArgumentList.Add("copy");
+        psi.ArgumentList.Add("-f");
+        psi.ArgumentList.Add("truehd");
+        psi.ArgumentList.Add(outputThdPath);
+
+        RunExternalProcess(psi, "ffmpeg", GetTrueHdTimeoutMs());
+        if (!File.Exists(outputThdPath) || new FileInfo(outputThdPath).Length == 0)
+        {
+            throw new InvalidDataException("ffmpeg extracted 0 bytes from TrueHD Matroska container.");
+        }
+        Console.Error.WriteLine(
+            $"[cavern-sidecar] extracted raw TrueHD stream via ffmpeg ({new FileInfo(outputThdPath).Length} bytes) in {sw.ElapsedMilliseconds}ms");
+    }
+
+    private static void RunTruehddDecode(string truehddPath, string rawThdPath, string masterPrefix)
+    {
+        var sw = Stopwatch.StartNew();
+        var psi = new ProcessStartInfo
+        {
+            FileName = truehddPath,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+        };
+        psi.ArgumentList.Add("decode");
+        psi.ArgumentList.Add("--output-path");
+        psi.ArgumentList.Add(masterPrefix);
+        psi.ArgumentList.Add(rawThdPath);
+
+        RunExternalProcess(psi, "truehdd", GetTrueHdTimeoutMs());
+        Console.Error.WriteLine($"[cavern-sidecar] truehdd decoded DAMF master in {sw.ElapsedMilliseconds}ms");
+    }
+
+    private static int GetTrueHdTimeoutMs()
+    {
+        string? raw = Environment.GetEnvironmentVariable("VOID_TRUEHD_TIMEOUT_SECS");
+        if (int.TryParse(raw, out int secs))
+        {
+            return Math.Clamp(secs, 15, 600) * 1000;
+        }
+        return 90_000;
+    }
+
+    private static void RunExternalProcess(ProcessStartInfo psi, string toolName, int timeoutMs)
+    {
+        using var proc = Process.Start(psi)
+            ?? throw new InvalidOperationException($"Failed to start '{toolName}'.");
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+        var stderrTask = proc.StandardError.ReadToEndAsync();
+        if (!proc.WaitForExit(timeoutMs))
+        {
+            try { proc.Kill(entireProcessTree: true); } catch { /* ignore */ }
+            throw new TimeoutException($"'{toolName}' timed out after {timeoutMs / 1000}s.");
+        }
+        // Ensure async pipe readers flush completely after process exit.
+        proc.WaitForExit();
+        string stderr = stderrTask.GetAwaiter().GetResult().Trim();
+        string stdout = stdoutTask.GetAwaiter().GetResult().Trim();
+        if (proc.ExitCode != 0)
+        {
+            string detail = !string.IsNullOrEmpty(stderr) ? stderr : stdout;
+            throw new InvalidOperationException(
+                string.IsNullOrEmpty(detail)
+                    ? $"'{toolName}' failed with exit code {proc.ExitCode}."
+                    : $"'{toolName}' failed (exit {proc.ExitCode}): {detail}");
+        }
+    }
+
+    private static string FindDecodedTrueHdOutput(string workDir)
+    {
+        string directAtmos = Path.Combine(workDir, "master.atmos");
+        if (File.Exists(directAtmos)) return directAtmos;
+
+        string[] segmentedAtmos = Directory.GetFiles(workDir, "master*.atmos");
+        Array.Sort(segmentedAtmos, StringComparer.Ordinal);
+        if (segmentedAtmos.Length > 0) return segmentedAtmos[0];
+
+        string directCaf = Path.Combine(workDir, "master.caf");
+        if (File.Exists(directCaf)) return directCaf;
+
+        string[] segmentedCaf = Directory.GetFiles(workDir, "master*.caf");
+        Array.Sort(segmentedCaf, StringComparer.Ordinal);
+        if (segmentedCaf.Length > 0) return segmentedCaf[0];
+
+        throw new InvalidDataException("truehdd decode completed but produced no .atmos or .caf output.");
+    }
+
+    private static bool FileContainsTrueHdSync(string path)
+    {
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            int cap = (int)Math.Min(fs.Length, 64 * 1024);
+            if (cap < 8) return false;
+            byte[] buf = new byte[cap];
+            int n = fs.Read(buf, 0, cap);
+            for (int i = 0; i + 4 <= n; i++)
+            {
+                if (buf[i] == 0xF8 && buf[i + 1] == 0x72 && buf[i + 2] == 0x6F
+                    && (buf[i + 3] == 0xBA || buf[i + 3] == 0xBB))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static string CreateTempWorkDir()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), $"void-truehd-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        lock (TempDirsLock)
+        {
+            ActiveTempDirs.Add(dir);
+        }
+        return dir;
+    }
+
+    private static void TryDeleteDirectory(string? dir)
+    {
+        if (string.IsNullOrEmpty(dir)) return;
+        lock (TempDirsLock)
+        {
+            ActiveTempDirs.Remove(dir);
+        }
+        try
+        {
+            if (Directory.Exists(dir))
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+        }
+        catch
+        {
+            // Ignore temp cleanup races
+        }
+    }
+
+    private static void CleanupAllTempDirs()
+    {
+        string[] dirs;
+        lock (TempDirsLock)
+        {
+            dirs = ActiveTempDirs.ToArray();
+            ActiveTempDirs.Clear();
+        }
+        foreach (string dir in dirs)
+        {
+            try
+            {
+                if (Directory.Exists(dir))
+                {
+                    Directory.Delete(dir, recursive: true);
+                }
+            }
+            catch
+            {
+                // Ignore shutdown cleanup races
+            }
+        }
     }
 
     private static bool FileStartsWithTrueHdSync(string path)
@@ -206,10 +591,22 @@ internal sealed class DecoderSession : IDisposable
         _ownedStream = null;
         _tempChunkPath = null;
 
+        if (!string.IsNullOrEmpty(tempPath) && IsTrueHdSourcePath(tempPath))
+        {
+            stream.Dispose();
+            return OpenTrueHdViaTruehdd(tempPath, extraTempFile: tempPath);
+        }
+
         try
         {
-            var reader = OpenReaderForStream(stream);
-            return InitializeReader(reader, ownedStream: stream, tempPath: tempPath);
+            var reader = AudioReader.Open(stream);
+            if (reader is MeridianLosslessPackingReader && !string.IsNullOrEmpty(tempPath))
+            {
+                reader.Dispose();
+                stream.Dispose();
+                return OpenTrueHdViaTruehdd(tempPath, extraTempFile: tempPath);
+            }
+            return InitializeReader(reader, ownedStream: stream, tempPath: tempPath, tempWorkDir: null);
         }
         catch
         {
@@ -222,7 +619,8 @@ internal sealed class DecoderSession : IDisposable
     private (int SampleRate, ushort Channels, bool HasObjects, ushort ObjectCount, long TotalSamples) InitializeReader(
         AudioReader reader,
         Stream? ownedStream,
-        string? tempPath)
+        string? tempPath,
+        string? tempWorkDir)
     {
         try
         {
@@ -341,6 +739,7 @@ internal sealed class DecoderSession : IDisposable
             _listener = listener;
             _ownedStream = ownedStream;
             _tempChunkPath = tempPath;
+            _tempWorkDir = tempWorkDir;
             _sampleRate = listener.SampleRate;
             _totalSamples = reader.Length;
             _samplesRendered = 0;
@@ -362,6 +761,7 @@ internal sealed class DecoderSession : IDisposable
             reader.Dispose();
             ownedStream?.Dispose();
             TryDeleteFile(tempPath);
+            TryDeleteDirectory(tempWorkDir);
             throw;
         }
     }
@@ -607,6 +1007,8 @@ internal sealed class DecoderSession : IDisposable
 
         TryDeleteFile(_tempChunkPath);
         _tempChunkPath = null;
+        TryDeleteDirectory(_tempWorkDir);
+        _tempWorkDir = null;
         _samplesRendered = 0;
         _totalSamples = 0;
     }

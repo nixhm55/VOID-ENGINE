@@ -179,17 +179,23 @@ pub(crate) fn probe_metadata(
         {
             let mut p = track.codec_params.clone();
             let alac_cfg = fixup_codec_params(&mut p);
-            if let Some(sr) = p.sample_rate.filter(|&sr| sr >= 8_000) {
-                meta.sample_rate = sr;
+            // For Matroska TrueHD/Atmos, trust Matroska's own Tracks/SamplingFrequency
+            // rather than letting Symphonia overwrite it from a secondary non-Atmos track.
+            if !(is_matroska && atmos_kind.is_some()) {
+                if let Some(sr) = p.sample_rate.filter(|&sr| sr >= 8_000) {
+                    meta.sample_rate = sr;
+                }
             }
             if atmos_kind.is_none() {
                 meta.bit_depth = resolved_bit_depth(&p);
             }
-            if let Some(ch) = alac_cfg
-                .map(|c| c.channels as u16)
-                .or_else(|| p.channels.map(|c| c.count() as u16))
-            {
-                meta.channels = ch;
+            if !(is_matroska && atmos_kind.is_some()) {
+                if let Some(ch) = alac_cfg
+                    .map(|c| c.channels as u16)
+                    .or_else(|| p.channels.map(|c| c.count() as u16))
+                {
+                    meta.channels = ch;
+                }
             }
             if let Some(frames) = p.n_frames {
                 if meta.sample_rate >= 8_000 {
@@ -332,8 +338,10 @@ const EBML_ID_DURATION: u32 = 0x4489;
 const EBML_ID_TITLE: u32 = 0x7BA9;
 const EBML_ID_TRACKS: u32 = 0x1654_AE6B;
 const EBML_ID_TRACK_ENTRY: u32 = 0xAE;
+const EBML_ID_CODEC_ID: u32 = 0x86;
 const EBML_ID_AUDIO: u32 = 0xE1;
 const EBML_ID_SAMPLING_FREQ: u32 = 0xB5;
+const EBML_ID_OUTPUT_SAMPLING_FREQ: u32 = 0x78B5;
 const EBML_ID_CHANNELS: u32 = 0x9F;
 const EBML_ID_BIT_DEPTH: u32 = 0x6264;
 const EBML_ID_CLUSTER: u32 = 0x1F43_B675;
@@ -606,41 +614,89 @@ fn parse_mkv_info(data: &[u8], parsed: &mut MatroskaParsedMeta) {
 }
 
 fn parse_mkv_tracks(data: &[u8], parsed: &mut MatroskaParsedMeta) {
+    let mut best_priority = 0u8;
     for (id, body) in iter_ebml_children(data) {
         if id != EBML_ID_TRACK_ENTRY {
             continue;
         }
+        let mut codec_id = String::new();
+        let mut audio_body: Option<&[u8]> = None;
         for (cid, cbody) in iter_ebml_children(body) {
-            if cid != EBML_ID_AUDIO {
-                continue;
-            }
-            for (aid, abody) in iter_ebml_children(cbody) {
-                match aid {
-                    EBML_ID_SAMPLING_FREQ => {
-                        if let Some(sr) = read_be_float(abody) {
-                            let hz = sr.round() as u32;
-                            if (8_000..=768_000).contains(&hz) && parsed.sample_rate.is_none() {
-                                parsed.sample_rate = Some(hz);
-                            }
-                        }
-                    }
-                    EBML_ID_CHANNELS => {
-                        if let Some(ch) = read_be_u64_var(abody) {
-                            if (1..=32).contains(&ch) && parsed.channels.is_none() {
-                                parsed.channels = Some(ch as u16);
-                            }
-                        }
-                    }
-                    EBML_ID_BIT_DEPTH => {
-                        if let Some(bits) = read_be_u64_var(abody) {
-                            if (8..=64).contains(&bits) && parsed.bit_depth.is_none() {
-                                parsed.bit_depth = Some(bits as u16);
-                            }
-                        }
-                    }
-                    _ => {}
+            match cid {
+                EBML_ID_CODEC_ID => {
+                    codec_id = String::from_utf8_lossy(cbody).trim().to_ascii_uppercase();
                 }
+                EBML_ID_AUDIO => audio_body = Some(cbody),
+                _ => {}
             }
+        }
+        let Some(cbody) = audio_body else {
+            continue;
+        };
+        // Prefer Atmos / TrueHD tracks over any secondary stereo/commentary tracks.
+        let priority = if codec_id.starts_with("A_TRUEHD") || codec_id.starts_with("A_MLP") {
+            3u8
+        } else if codec_id.starts_with("A_EAC3") {
+            2u8
+        } else {
+            1u8
+        };
+        if priority < best_priority {
+            continue;
+        }
+
+        let mut sr: Option<u32> = None;
+        let mut out_sr: Option<u32> = None;
+        let mut ch: Option<u16> = None;
+        let mut bits: Option<u16> = None;
+        for (aid, abody) in iter_ebml_children(cbody) {
+            match aid {
+                EBML_ID_SAMPLING_FREQ => {
+                    if let Some(v) = read_be_float(abody) {
+                        let hz = v.round() as u32;
+                        if (8_000..=768_000).contains(&hz) {
+                            sr = Some(hz);
+                        }
+                    }
+                }
+                EBML_ID_OUTPUT_SAMPLING_FREQ => {
+                    if let Some(v) = read_be_float(abody) {
+                        let hz = v.round() as u32;
+                        if (8_000..=768_000).contains(&hz) {
+                            out_sr = Some(hz);
+                        }
+                    }
+                }
+                EBML_ID_CHANNELS => {
+                    if let Some(v) = read_be_u64_var(abody) {
+                        if (1..=32).contains(&v) {
+                            ch = Some(v as u16);
+                        }
+                    }
+                }
+                EBML_ID_BIT_DEPTH => {
+                    if let Some(v) = read_be_u64_var(abody) {
+                        if (8..=64).contains(&v) {
+                            bits = Some(v as u16);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let resolved_sr = out_sr.or(sr);
+        if priority > best_priority || parsed.sample_rate.is_none() {
+            if let Some(hz) = resolved_sr {
+                parsed.sample_rate = Some(hz);
+            }
+            if let Some(c) = ch {
+                parsed.channels = Some(c);
+            }
+            if let Some(b) = bits {
+                parsed.bit_depth = Some(b);
+            }
+            best_priority = priority;
         }
     }
 }
@@ -1627,6 +1683,55 @@ mod tests {
             .cover_thumb_data_url
             .as_deref()
             .is_some_and(|u| u.starts_with("data:image/jpeg;base64,")));
+    }
+
+    #[test]
+    fn parses_matroska_sampling_frequency_48k_and_96k() {
+        let build_mka = |sr_bytes: &[u8], channels: u8| {
+            let ebml_header = ebml_elem(EBML_ID_HEADER, &ebml_elem(0x4282, b"matroska"));
+            // Secondary 44.1 kHz commentary track placed first to verify TrueHD track priority
+            let mut sec_audio = Vec::new();
+            sec_audio.extend_from_slice(&ebml_elem(EBML_ID_SAMPLING_FREQ, &44_100.0f32.to_be_bytes()));
+            sec_audio.extend_from_slice(&ebml_elem(EBML_ID_CHANNELS, &[2u8]));
+            let mut sec_track = Vec::new();
+            sec_track.extend_from_slice(&ebml_elem(EBML_ID_CODEC_ID, b"A_AAC"));
+            sec_track.extend_from_slice(&ebml_elem(EBML_ID_AUDIO, &sec_audio));
+
+            let mut thd_audio = Vec::new();
+            thd_audio.extend_from_slice(&ebml_elem(EBML_ID_SAMPLING_FREQ, sr_bytes));
+            thd_audio.extend_from_slice(&ebml_elem(EBML_ID_CHANNELS, &[channels]));
+            let mut thd_track = Vec::new();
+            thd_track.extend_from_slice(&ebml_elem(EBML_ID_CODEC_ID, b"A_TRUEHD"));
+            thd_track.extend_from_slice(&ebml_elem(EBML_ID_AUDIO, &thd_audio));
+
+            let mut tracks_body = Vec::new();
+            tracks_body.extend_from_slice(&ebml_elem(EBML_ID_TRACK_ENTRY, &sec_track));
+            tracks_body.extend_from_slice(&ebml_elem(EBML_ID_TRACK_ENTRY, &thd_track));
+            let seg = ebml_elem(EBML_ID_SEGMENT, &ebml_elem(EBML_ID_TRACKS, &tracks_body));
+
+            let mut mka = Vec::new();
+            mka.extend_from_slice(&ebml_header);
+            mka.extend_from_slice(&seg);
+            mka
+        };
+
+        // 48 kHz (4-byte f32) -> DOLBY ATMOS LOSSLESS
+        let p48 = std::env::temp_dir().join(format!("void-mkv-48k-{}.mka", std::process::id()));
+        fs::write(&p48, build_mka(&48_000.0f32.to_be_bytes(), 8)).unwrap();
+        let m48 = probe_metadata(p48.to_str().unwrap(), HashMap::new()).unwrap();
+        let _ = fs::remove_file(&p48);
+        assert_eq!(m48.sample_rate, 48_000);
+        assert_eq!(m48.channels, 8);
+        assert_eq!(m48.codec_badge, "DOLBY ATMOS LOSSLESS");
+
+        // 96 kHz (8-byte f64) -> DOLBY ATMOS HI-RES
+        let p96 = std::env::temp_dir().join(format!("void-mkv-96k-{}.mka", std::process::id()));
+        fs::write(&p96, build_mka(&96_000.0f64.to_be_bytes(), 8)).unwrap();
+        let m96 = probe_metadata(p96.to_str().unwrap(), HashMap::new()).unwrap();
+        let _ = fs::remove_file(&p96);
+        assert_eq!(m96.sample_rate, 96_000);
+        assert_eq!(m96.channels, 8);
+        assert_eq!(m96.codec_badge, "DOLBY ATMOS HI-RES");
     }
 
     #[test]

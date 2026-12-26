@@ -13,6 +13,8 @@ use std::{
 /// Auto-terminate idle `cavern-sidecar` after 4 minutes of Atmos inactivity
 /// so memory & CPU drop back to 0 when Atmos is not actively used.
 const IDLE_SLEEP_TIMEOUT: Duration = Duration::from_secs(240);
+/// Generous timeout for `truehdd decode` on large Blu-ray TrueHD Atmos `.mka` files.
+const TRUEHD_DECODE_TIMEOUT_SECS: &str = "90";
 const MAX_SPAWN_RETRIES: usize = 2;
 
 const CMD_OPEN_PATH: u8 = 0x01;
@@ -231,6 +233,7 @@ impl CavernSupervisor {
                 .and_then(|_| proc.recv_frame())
             {
                 Ok((RESP_METADATA, payload)) => {
+                    st.last_activity = Instant::now();
                     st.active_stream = true;
                     return parse_metadata(&payload);
                 }
@@ -284,6 +287,7 @@ impl CavernSupervisor {
         proc.send_frame(CMD_OPEN_CHUNK_END, &[])?;
         match proc.recv_frame()? {
             (RESP_METADATA, payload) => {
+                st.last_activity = Instant::now();
                 st.active_stream = true;
                 parse_metadata(&payload)
             }
@@ -402,9 +406,19 @@ fn ensure_spawned(
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        // Low-RAM .NET GC guardrails (also safe no-ops for NativeAOT).
+        // Low-RAM .NET GC guardrails (128 MiB headroom for 16-object 24-bit DAMF).
         .env("DOTNET_gcServer", "0")
-        .env("DOTNET_GCHeapHardLimit", "0x4000000"); // 64 MiB cap
+        .env("DOTNET_GCHeapHardLimit", "0x8000000");
+
+    if env::var_os("VOID_TRUEHD_TIMEOUT_SECS").is_none() {
+        cmd.env("VOID_TRUEHD_TIMEOUT_SECS", TRUEHD_DECODE_TIMEOUT_SECS);
+    }
+    if let Some(home) = env::var_os("HOME") {
+        cmd.env("HOME", &home);
+    }
+    if let Some(enriched_path) = build_sidecar_path_env() {
+        cmd.env("PATH", enriched_path);
+    }
 
     #[cfg(target_os = "windows")]
     {
@@ -541,6 +555,32 @@ fn parse_metadata(payload: &[u8]) -> io::Result<AtmosMetadata> {
         object_count: u16::from_le_bytes(payload[7..9].try_into().unwrap()),
         total_samples: i64::from_le_bytes(payload[9..17].try_into().unwrap()),
     })
+}
+
+/// Preserves the existing `PATH` and appends `~/.cargo/bin`, `/opt/homebrew/bin`,
+/// and `/usr/local/bin` when absent so GUI `.app` bundles launched from Finder can
+/// always resolve `truehdd` and `ffmpeg` inside `cavern-sidecar`.
+fn build_sidecar_path_env() -> Option<std::ffi::OsString> {
+    let mut dirs: Vec<PathBuf> = env::var_os("PATH")
+        .map(|p| env::split_paths(&p).collect())
+        .unwrap_or_default();
+
+    let mut extras: Vec<PathBuf> = Vec::new();
+    if let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) {
+        extras.push(PathBuf::from(home).join(".cargo").join("bin"));
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        extras.push(PathBuf::from("/opt/homebrew/bin"));
+        extras.push(PathBuf::from("/usr/local/bin"));
+    }
+
+    for extra in extras {
+        if !dirs.iter().any(|d| d == &extra) {
+            dirs.push(extra);
+        }
+    }
+    env::join_paths(dirs).ok()
 }
 
 fn sidecar_binary_name() -> &'static str {
