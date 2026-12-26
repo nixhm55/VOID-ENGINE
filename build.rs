@@ -2,6 +2,7 @@ use std::path::Path;
 
 fn main() {
     println!("cargo:rerun-if-changed=src/native_bridge/audio/macos_atmos.m");
+    println!("cargo:rerun-if-changed=src/native_bridge/audio/windows_atmos.cpp");
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_OS");
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ARCH");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_MAX");
@@ -34,8 +35,32 @@ fn main() {
         println!("cargo:rustc-link-arg=-framework");
         println!("cargo:rustc-link-arg=AVFoundation");
         println!("cargo:rustc-link-arg=-framework");
+        println!("cargo:rustc-link-arg=AudioToolbox");
+        println!("cargo:rustc-link-arg=-framework");
         println!("cargo:rustc-link-arg=CoreMedia");
         println!("cargo:rustc-link-arg=-framework");
         println!("cargo:rustc-link-arg=Foundation");
+    } else if target_os == "windows" && has_max {
+        cc::Build::new()
+            .cpp(true)
+            .file("src/native_bridge/audio/windows_atmos.cpp")
+            .cargo_metadata(false)
+            .compile("void_windows_atmos");
+
+        let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR not set by Cargo");
+        let msvc_lib = Path::new(&out_dir).join("void_windows_atmos.lib");
+        let gnu_lib = Path::new(&out_dir).join("libvoid_windows_atmos.a");
+        if msvc_lib.is_file() {
+            println!("cargo:rustc-link-arg={}", msvc_lib.display());
+            println!("cargo:rustc-link-arg=ole32.lib");
+        } else if gnu_lib.is_file() {
+            println!("cargo:rustc-link-arg={}", gnu_lib.display());
+            println!("cargo:rustc-link-arg=-lole32");
+        } else {
+            panic!(
+                "Expected Windows spatial audio archive in {}",
+                out_dir
+            );
+        }
     }
 }

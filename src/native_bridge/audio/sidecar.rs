@@ -40,6 +40,7 @@ pub(crate) enum AtmosRenderMode {
     Binaural = 0,
     Speaker = 1,
     Stereo = 2,
+    Layout714 = 3,
 }
 
 impl AtmosRenderMode {
@@ -47,6 +48,7 @@ impl AtmosRenderMode {
         match value.to_ascii_lowercase().as_str() {
             "speaker" | "speakers" => Self::Speaker,
             "stereo" | "downmix" => Self::Stereo,
+            "7.1.4" | "layout714" => Self::Layout714,
             _ => Self::Binaural,
         }
     }
@@ -56,6 +58,7 @@ impl AtmosRenderMode {
             Self::Binaural => "binaural",
             Self::Speaker => "speaker",
             Self::Stereo => "stereo",
+            Self::Layout714 => "7.1.4",
         }
     }
 }
@@ -330,6 +333,16 @@ impl CavernSupervisor {
     }
 
     pub(crate) fn read_pcm_frames(&self, max_frames: u32, out: &mut Vec<f32>) -> io::Result<bool> {
+        self.read_pcm_frames_channels(max_frames, 2, true, out)
+    }
+
+    pub(crate) fn read_pcm_frames_channels(
+        &self,
+        max_frames: u32,
+        channels: usize,
+        clamp_unit: bool,
+        out: &mut Vec<f32>,
+    ) -> io::Result<bool> {
         let mut st = self.state.lock().unwrap();
         st.last_activity = Instant::now();
         let Some(proc) = st.proc.as_mut() else {
@@ -338,7 +351,7 @@ impl CavernSupervisor {
         proc.send_frame(CMD_READ_FRAMES, &max_frames.to_le_bytes())?;
         match proc.recv_frame()? {
             (RESP_PCM, bytes) => {
-                decode_pcm_payload(&bytes, out)?;
+                decode_pcm_payload_channels(&bytes, channels, clamp_unit, out)?;
                 Ok(true)
             }
             (RESP_EOF, _) => {
@@ -552,15 +565,28 @@ fn expect_ok(proc: &mut LiveProcess) -> io::Result<()> {
     }
 }
 
-/// Decodes little-endian interleaved stereo `f32` PCM from a `RESP_PCM` payload,
-/// verifying exact 8-byte stereo frame alignment and clamping/zeroing non-finite samples.
+/// Decodes little-endian interleaved `f32` PCM from a `RESP_PCM` payload,
+/// verifying exact `channels * 4` byte frame alignment and zeroing non-finite samples.
+#[cfg_attr(not(test), allow(dead_code))]
 fn decode_pcm_payload(bytes: &[u8], out: &mut Vec<f32>) -> io::Result<()> {
-    if bytes.len() % 8 != 0 {
+    decode_pcm_payload_channels(bytes, 2, true, out)
+}
+
+fn decode_pcm_payload_channels(
+    bytes: &[u8],
+    channels: usize,
+    clamp_unit: bool,
+    out: &mut Vec<f32>,
+) -> io::Result<()> {
+    let stride = channels.max(1) * 4;
+    if bytes.len() % stride != 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "Sidecar PCM payload misaligned: {} bytes is not a multiple of 8 (stereo f32)",
-                bytes.len()
+                "Sidecar PCM payload misaligned: {} bytes is not a multiple of {} ({}ch f32)",
+                bytes.len(),
+                stride,
+                channels
             ),
         ));
     }
@@ -568,7 +594,13 @@ fn decode_pcm_payload(bytes: &[u8], out: &mut Vec<f32>) -> io::Result<()> {
     out.reserve(bytes.len() / 4);
     for chunk in bytes.chunks_exact(4) {
         let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        out.push(if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 });
+        if !v.is_finite() {
+            out.push(0.0);
+        } else if clamp_unit {
+            out.push(v.clamp(-1.0, 1.0));
+        } else {
+            out.push(v);
+        }
     }
     Ok(())
 }

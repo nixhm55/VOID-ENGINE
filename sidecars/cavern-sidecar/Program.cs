@@ -13,6 +13,7 @@ internal enum RenderMode : byte
     Binaural = 0,
     Speaker = 1,
     Stereo = 2,
+    Layout714 = 3,
 }
 
 internal enum CommandType : byte
@@ -1364,14 +1365,15 @@ internal sealed class DecoderSession : IDisposable
             ApplyStaticChannelLayout(_mode);
 
             int sr = reader.SampleRate >= 44100 ? reader.SampleRate : DefaultSampleRate;
+            float mixHeadroom = _mode == RenderMode.Layout714 ? 1.0f : ObjectMixHeadroom;
             var listener = new Listener(false)
             {
                 SampleRate = sr,
                 UpdateRate = UpdateRate,
                 MaximumSources = 128,
                 Range = 1000f,
-                Volume = _dialnormGain * ObjectMixHeadroom,
-                LFEVolume = _lfeGain * ObjectMixHeadroom,
+                Volume = _dialnormGain * mixHeadroom,
+                LFEVolume = _lfeGain * mixHeadroom,
                 Normalizer = 0f,
             };
 
@@ -1387,12 +1389,13 @@ internal sealed class DecoderSession : IDisposable
 
             ConfigureListener(listener, renderer);
 
+            ushort outChannels = (ushort)(_mode == RenderMode.Layout714 ? 12 : 2);
             int objCount = renderer.Objects.Count;
             Console.Error.WriteLine(
-                $"[cavern-sidecar] opened stream: sr={_sampleRate}Hz, objects={objCount}, hasObjects={renderer.HasObjects}, len={_totalSamples}, renderCh={Listener.Channels.Length}, mode={_mode}");
+                $"[cavern-sidecar] opened stream: sr={_sampleRate}Hz, objects={objCount}, hasObjects={renderer.HasObjects}, len={_totalSamples}, renderCh={Listener.Channels.Length}, outCh={outChannels}, mode={_mode}");
             return (
                 _sampleRate,
-                2,
+                outChannels,
                 renderer.HasObjects,
                 (ushort)Math.Clamp(objCount, 0, ushort.MaxValue),
                 _totalSamples);
@@ -1417,9 +1420,9 @@ internal sealed class DecoderSession : IDisposable
                 break;
 
             case RenderMode.Speaker:
+            case RenderMode.Layout714:
                 Listener.HeadphoneVirtualizer = false;
-                // Render into a 7.1.4 spatial bed (12 channels) and fold down
-                // with a gentle spatial stereo virtualizer matrix.
+                // Render into a discrete 7.1.4 Dolby Atmos spatial bed (12 channels).
                 Listener.ReplaceChannels(12);
                 break;
 
@@ -1434,8 +1437,9 @@ internal sealed class DecoderSession : IDisposable
     private void ConfigureListener(Listener listener, Renderer renderer)
     {
         listener.DetachAllSources();
-        listener.Volume = _dialnormGain * ObjectMixHeadroom;
-        listener.LFEVolume = _lfeGain * ObjectMixHeadroom;
+        float mixHeadroom = _mode == RenderMode.Layout714 ? 1.0f : ObjectMixHeadroom;
+        listener.Volume = _dialnormGain * mixHeadroom;
+        listener.LFEVolume = _lfeGain * mixHeadroom;
         ApplyStaticChannelLayout(_mode);
         listener.AttachSources(renderer.Objects);
     }
@@ -1486,7 +1490,8 @@ internal sealed class DecoderSession : IDisposable
             }
         }
 
-        EnsureScratchCapacity(maxFrames);
+        int outChannels = _mode == RenderMode.Layout714 ? 12 : 2;
+        EnsureScratchCapacity(maxFrames, outChannels);
 
         int framesWritten = 0;
         while (framesWritten < maxFrames)
@@ -1506,7 +1511,11 @@ internal sealed class DecoderSession : IDisposable
                 break;
             }
 
-            if (channels == 2)
+            if (outChannels == 12)
+            {
+                WriteDiscrete714(rendered, channels, _stereoScratch, framesWritten, toCopy);
+            }
+            else if (channels == 2)
             {
                 int dstBase = framesWritten * 2;
                 int count = toCopy * 2;
@@ -1529,7 +1538,7 @@ internal sealed class DecoderSession : IDisposable
             return ReadOnlySpan<byte>.Empty;
         }
 
-        int floatCount = framesWritten * 2;
+        int floatCount = framesWritten * outChannels;
         int byteCount = floatCount * sizeof(float);
         var wire = _pcmWireScratch.AsSpan(0, byteCount);
         for (int i = 0; i < floatCount; i++)
@@ -1537,6 +1546,39 @@ internal sealed class DecoderSession : IDisposable
             BinaryPrimitives.WriteSingleLittleEndian(wire.Slice(i * 4, 4), _stereoScratch[i]);
         }
         return wire;
+    }
+
+    /// <summary>
+    /// Maps Cavern's 12-channel 7.1.4 bed (L, R, C, LFE, RL, RR, SL, SR, TFL, TFR, TRL, TRR)
+    /// to the exact standard Dolby Atmos 7.1.4 / Apple kAudioChannelLayoutTag_Atmos_7_1_4 order:
+    /// [0] FL, [1] FR, [2] FC, [3] LFE, [4] SL, [5] SR, [6] RL, [7] RR, [8] TFL, [9] TFR, [10] TRL, [11] TRR.
+    /// Preserves full 24-bit dynamic range without premature hard-clipping.
+    /// </summary>
+    private static void WriteDiscrete714(
+        float[] src,
+        int ch,
+        float[] dst,
+        int dstFrameOffset,
+        int frames)
+    {
+        for (int i = 0; i < frames; i++)
+        {
+            int s = i * ch;
+            int d = (dstFrameOffset + i) * 12;
+            dst[d + 0] = SanitizeFinite(src[s]);
+            dst[d + 1] = ch > 1 ? SanitizeFinite(src[s + 1]) : dst[d + 0];
+            dst[d + 2] = ch > 2 ? SanitizeFinite(src[s + 2]) : 0.0f;
+            dst[d + 3] = ch > 3 ? SanitizeFinite(src[s + 3]) : 0.0f;
+            // Cavern 12ch places RL/RR at [4,5] and SL/SR at [6,7]; swap to standard Atmos 7.1.4 [SL,SR,RL,RR].
+            dst[d + 4] = ch > 6 ? SanitizeFinite(src[s + 6]) : 0.0f;
+            dst[d + 5] = ch > 7 ? SanitizeFinite(src[s + 7]) : 0.0f;
+            dst[d + 6] = ch > 4 ? SanitizeFinite(src[s + 4]) : 0.0f;
+            dst[d + 7] = ch > 5 ? SanitizeFinite(src[s + 5]) : 0.0f;
+            dst[d + 8] = ch > 8 ? SanitizeFinite(src[s + 8]) : 0.0f;
+            dst[d + 9] = ch > 9 ? SanitizeFinite(src[s + 9]) : 0.0f;
+            dst[d + 10] = ch > 10 ? SanitizeFinite(src[s + 10]) : 0.0f;
+            dst[d + 11] = ch > 11 ? SanitizeFinite(src[s + 11]) : 0.0f;
+        }
     }
 
     /// <summary>
@@ -1562,9 +1604,9 @@ internal sealed class DecoderSession : IDisposable
 
     private static float SanitizeSample(float s) => SoftLimitSample(s);
 
-    private void EnsureScratchCapacity(int frames)
+    private void EnsureScratchCapacity(int frames, int outChannels)
     {
-        int floatsNeeded = frames * 2;
+        int floatsNeeded = frames * outChannels;
         if (_stereoScratch.Length < floatsNeeded)
         {
             _stereoScratch = new float[floatsNeeded];
@@ -2060,8 +2102,50 @@ internal static class Program
                 return 1;
             }
 
+            // Verify discrete 12-channel 7.1.4 Atmos spatial render output
+            Listener.HeadphoneVirtualizer = false;
+            Listener.ReplaceChannels(12);
+            var listener714 = new Listener(false)
+            {
+                SampleRate = sr,
+                UpdateRate = updateRate,
+                MaximumSources = 128,
+                Range = 1000f,
+                Normalizer = 0f,
+            };
+            var overheadSrc = new Source
+            {
+                Clip = clip,
+                Position = new System.Numerics.Vector3(-0.5f, 0.8f, 0.5f),
+                Volume = 1.0f,
+            };
+            listener714.AttachSource(overheadSrc);
+            float[] rendered714 = listener714.Render();
+            listener714.DetachAllSources();
+            if (rendered714 is null || rendered714.Length != updateRate * 12)
+            {
+                Console.Error.WriteLine(
+                    $"[cavern-sidecar] self-test FAILED (7.1.4): unexpected length {rendered714?.Length ?? 0}");
+                return 1;
+            }
+            float peak714 = 0f;
+            foreach (float sample in rendered714)
+            {
+                if (!float.IsFinite(sample))
+                {
+                    Console.Error.WriteLine("[cavern-sidecar] self-test FAILED (7.1.4): non-finite sample");
+                    return 1;
+                }
+                peak714 = MathF.Max(peak714, MathF.Abs(sample));
+            }
+            if (peak714 < 0.01f)
+            {
+                Console.Error.WriteLine($"[cavern-sidecar] self-test FAILED (7.1.4): silent output peak={peak714}");
+                return 1;
+            }
+
             Console.Error.WriteLine(
-                $"[cavern-sidecar] self-test OK: Cavern {Listener.Version}, verified stereo/binaural PCM, -6 dB headroom + tanh soft limiter, zero-ffmpeg Matroska TrueHD demux, and bundled truehdd resolution.");
+                $"[cavern-sidecar] self-test OK: Cavern {Listener.Version}, verified stereo/binaural + 12ch 7.1.4 PCM, -6 dB headroom + tanh soft limiter, zero-ffmpeg Matroska TrueHD demux, and bundled truehdd resolution.");
             return 0;
         }
         catch (Exception ex)

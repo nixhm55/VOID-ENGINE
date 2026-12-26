@@ -24,11 +24,11 @@ const STANDARD_RATES: &[u32] = &[
     44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000,
 ];
 
-/// Lock-free, callback-owned click/buzz-free envelope ramp state.
-/// - Pause/Stop: smooth 14 ms fade-out to pure `0.0` silence while keeping the
-///   CoreAudio stream running so DMA never repeats a stale buffer ("grrr" buzz).
-/// - Resume: smooth 10 ms fade-in from `0.0` to `1.0`.
-/// - Seek/Flush: quick 5 ms fade-out -> synchronous `consumer.clear()` -> smooth fade-in.
+/// Lock-free, callback-owned click/buzz-free raised-cosine envelope ramp state.
+/// - Pause/Stop: smooth 14 ms raised-cosine fade-out to pure `0.0` silence while keeping
+///   the CoreAudio stream running so DMA never repeats a stale buffer ("grrr" buzz).
+/// - Resume: smooth 10 ms raised-cosine fade-in from `0.0` to `1.0`.
+/// - Seek/Flush: quick 5 ms raised-cosine fade-out -> synchronous `consumer.clear()` -> smooth fade-in.
 struct CallbackRamp {
     gain: f32,
     fade_out_step: f32,
@@ -46,6 +46,18 @@ impl CallbackRamp {
             fade_in_step: (1.0 / (sr * 0.010)).clamp(0.0001, 0.05),
             seek_fade_step: (1.0 / (sr * 0.005)).clamp(0.0002, 0.1),
             silent_buffers: 0,
+        }
+    }
+
+    /// Smooth raised-cosine S-curve (`0.5 - 0.5 * cos(pi * t)`) with zero derivative at both ends.
+    #[inline(always)]
+    fn curved_gain(&self) -> f32 {
+        if self.gain <= 0.0 {
+            0.0
+        } else if self.gain >= 1.0 {
+            1.0
+        } else {
+            0.5 - 0.5 * (std::f32::consts::PI * self.gain).cos()
         }
     }
 }
@@ -625,8 +637,8 @@ fn next_ramped_stereo_frame(
             let l = consumer.try_pop().unwrap_or(0.0);
             let r = consumer.try_pop().unwrap_or(0.0);
             ramp.gain = (ramp.gain - ramp.seek_fade_step).max(0.0);
-            let g = ramp.gain;
-            if g == 0.0 {
+            let g = ramp.curved_gain();
+            if ramp.gain == 0.0 {
                 consumer.clear();
                 flush_done_gen.store(target_gen, Ordering::Release);
             }
@@ -642,7 +654,8 @@ fn next_ramped_stereo_frame(
             let l = consumer.try_pop().unwrap_or(0.0);
             let r = consumer.try_pop().unwrap_or(0.0);
             ramp.gain = (ramp.gain - ramp.fade_out_step).max(0.0);
-            return (l * ramp.gain, r * ramp.gain, false);
+            let g = ramp.curved_gain();
+            return (l * g, r * g, false);
         }
         return (0.0, 0.0, false);
     }
@@ -655,7 +668,8 @@ fn next_ramped_stereo_frame(
     if ramp.gain < 1.0 {
         ramp.gain = (ramp.gain + ramp.fade_in_step).min(1.0);
     }
-    (l * ramp.gain, r * ramp.gain, had_audio)
+    let g = ramp.curved_gain();
+    (l * g, r * g, had_audio)
 }
 
 /// Strictly lock-free, zero-allocation real-time f32 audio callback.

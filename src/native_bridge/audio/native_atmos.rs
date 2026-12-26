@@ -4,6 +4,9 @@ use std::{
     sync::OnceLock,
 };
 
+#[cfg(all(feature = "max", target_os = "windows"))]
+use std::ffi::c_void;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AtmosEnginePreference {
     Vanta,
@@ -13,7 +16,7 @@ pub(crate) enum AtmosEnginePreference {
 impl AtmosEnginePreference {
     pub(crate) fn from_str(value: &str) -> Self {
         match value.trim().to_ascii_lowercase().as_str() {
-            "native" | "apple" | "avfoundation" => Self::Native,
+            "native" | "apple" | "avfoundation" | "windows" | "spatial" => Self::Native,
             _ => Self::Vanta,
         }
     }
@@ -45,27 +48,69 @@ unsafe extern "C" {
     fn void_macos_atmos_duration_sec(handle: *mut c_void) -> f64;
     fn void_macos_atmos_is_playing(handle: *mut c_void) -> bool;
     fn void_macos_atmos_has_ended(handle: *mut c_void) -> bool;
+
+    fn void_macos_atmos_714_create(sample_rate: u32) -> *mut c_void;
+    fn void_macos_atmos_714_destroy(handle: *mut c_void);
+    fn void_macos_atmos_714_start(handle: *mut c_void);
+    fn void_macos_atmos_714_pause(handle: *mut c_void);
+    fn void_macos_atmos_714_flush(handle: *mut c_void);
+    fn void_macos_atmos_714_set_volume(handle: *mut c_void, volume: f32);
+    fn void_macos_atmos_714_is_ready_for_more(handle: *mut c_void) -> bool;
+    fn void_macos_atmos_714_has_failed(handle: *mut c_void) -> bool;
+    fn void_macos_atmos_714_enqueue(
+        handle: *mut c_void,
+        interleaved_12ch: *const f32,
+        frame_count: u32,
+    ) -> bool;
 }
 
-/// Real runtime hardware & OS capability check for native macOS AVFoundation
-/// Spatial Audio / Dolby Atmos support (Apple Silicon + macOS 12+ Spatial Audio).
-/// Always returns `false` on Windows, Linux, Intel Macs, or non-`max` builds.
+#[cfg(all(feature = "max", target_os = "windows"))]
+unsafe extern "C" {
+    fn void_windows_atmos_is_supported() -> bool;
+    fn void_windows_atmos_714_create(sample_rate: u32) -> *mut c_void;
+    fn void_windows_atmos_714_destroy(handle: *mut c_void);
+    fn void_windows_atmos_714_start(handle: *mut c_void) -> bool;
+    fn void_windows_atmos_714_pause(handle: *mut c_void);
+    fn void_windows_atmos_714_flush(handle: *mut c_void);
+    fn void_windows_atmos_714_set_volume(handle: *mut c_void, volume: f32);
+    fn void_windows_atmos_714_is_ready_for_more(handle: *mut c_void) -> bool;
+    fn void_windows_atmos_714_has_failed(handle: *mut c_void) -> bool;
+    fn void_windows_atmos_714_enqueue(
+        handle: *mut c_void,
+        interleaved_12ch: *const f32,
+        frame_count: u32,
+    ) -> bool;
+}
+
+/// Real runtime hardware & OS capability check for native OS Spatial Audio / Dolby Atmos:
+/// - macOS Apple Silicon (`aarch64` + `max`): macOS 12+ AVFoundation Spatial Audio.
+/// - Windows (`max`): WASAPI `ISpatialAudioClient` with height channels active
+///   (Dolby Atmos for Headphones, DTS Headphone:X, or Windows Sonic).
+/// - Intel Macs (`x86_64`), Linux, Android, or `lite` builds: always `false`.
 pub(crate) fn detect_native_atmos_support() -> bool {
     #[cfg(all(feature = "max", target_os = "macos", target_arch = "aarch64"))]
     {
         static CACHED: OnceLock<bool> = OnceLock::new();
         *CACHED.get_or_init(|| unsafe { void_macos_atmos_is_supported() })
     }
-    #[cfg(not(all(feature = "max", target_os = "macos", target_arch = "aarch64")))]
+    #[cfg(all(feature = "max", target_os = "windows"))]
+    {
+        unsafe { void_windows_atmos_is_supported() }
+    }
+    #[cfg(not(any(
+        all(feature = "max", target_os = "macos", target_arch = "aarch64"),
+        all(feature = "max", target_os = "windows")
+    )))]
     {
         false
     }
 }
 
-/// Returns `true` strictly for AVFoundation-compatible Dolby Atmos containers
-/// (`.m4a` / `.mp4` E-AC-3 JOC). Blu-ray TrueHD Atmos (`.mka`, `.mkv`, `.thd`,
-/// `.mlp`) and raw `.ec3`/`.eac3` always return `false` so they route to VANTA
-/// Dolby Atmos (Cavern + `truehdd`) without error.
+/// Returns `true` strictly for direct macOS `AVPlayer`-compatible Dolby Atmos
+/// containers (`.m4a` / `.mp4` E-AC-3 JOC). Blu-ray TrueHD Atmos (`.mka`, `.mkv`,
+/// `.thd`, `.mlp`) and raw `.ec3`/`.eac3` return `false` so they stream via
+/// Cavern 12-channel `7.1.4` into `NativeAtmos714Sink` (when Native is enabled)
+/// or VANTA Studio BRIR.
 pub(crate) fn is_avfoundation_compatible_atmos(source: &str, is_truehd: bool) -> bool {
     if is_truehd {
         return false;
@@ -89,27 +134,31 @@ pub(crate) fn sanitize_atmos_engine_preference(
     }
 }
 
-/// Determines which Atmos engine should actively play a track, enforcing strict
-/// format gating and silent fallback to `"vanta"` for TrueHD or unsupported platforms.
+/// Determines which Atmos engine should actively play a track.
+/// When Native Spatial Audio is enabled and supported on macOS Apple Silicon or
+/// Windows, ALL Atmos formats (including Blu-ray TrueHD `.mka`/`.mkv`/`.thd`/`.mlp`)
+/// are eligible for Native playback (`.m4a`/`.mp4` via `AVPlayer` on macOS, and
+/// TrueHD/Windows Atmos via 12-channel `7.1.4` `NativeAtmos714Sink`).
 pub(crate) fn resolve_effective_atmos_engine(
     pref: AtmosEnginePreference,
     native_supported: bool,
     is_atmos: bool,
-    source: &str,
-    is_truehd: bool,
+    _source: &str,
+    _is_truehd: bool,
 ) -> Option<AtmosEnginePreference> {
     if !is_atmos {
         return None;
     }
-    if pref == AtmosEnginePreference::Native
-        && native_supported
-        && is_avfoundation_compatible_atmos(source, is_truehd)
-    {
+    if pref == AtmosEnginePreference::Native && native_supported {
         Some(AtmosEnginePreference::Native)
     } else {
         Some(AtmosEnginePreference::Vanta)
     }
 }
+
+// ============================================================================
+// Direct AVPlayer Native Atmos Player (macOS Apple Silicon .m4a/.mp4 E-AC-3 JOC)
+// ============================================================================
 
 #[cfg(all(feature = "max", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) struct NativeAtmosPlayer {
@@ -203,7 +252,7 @@ impl NativeAtmosPlayer {
     }
 
     pub(crate) fn open(&mut self, _path: &str) -> Result<Option<f64>, String> {
-        Err("Native Dolby Atmos is not supported on this platform".to_string())
+        Err("Native AVPlayer Dolby Atmos is not supported on this platform".to_string())
     }
 
     pub(crate) fn play(&mut self) {}
@@ -229,6 +278,184 @@ impl NativeAtmosPlayer {
     }
 }
 
+// ============================================================================
+// Native 7.1.4 LPCM Spatial Sink
+// - macOS Apple Silicon: AVSampleBufferAudioRenderer (kAudioChannelLayoutTag_Atmos_7_1_4)
+// - Windows: WASAPI ISpatialAudioClient / ISpatialAudioObjectRenderStream
+// - Intel Mac / Linux / Android / lite: safe no-op stub (returns None)
+// ============================================================================
+
+#[cfg(any(
+    all(feature = "max", target_os = "macos", target_arch = "aarch64"),
+    all(feature = "max", target_os = "windows")
+))]
+pub(crate) struct NativeAtmos714Sink {
+    handle: *mut c_void,
+    pub(crate) sample_rate: u32,
+}
+
+#[cfg(any(
+    all(feature = "max", target_os = "macos", target_arch = "aarch64"),
+    all(feature = "max", target_os = "windows")
+))]
+unsafe impl Send for NativeAtmos714Sink {}
+
+#[cfg(any(
+    all(feature = "max", target_os = "macos", target_arch = "aarch64"),
+    all(feature = "max", target_os = "windows")
+))]
+impl NativeAtmos714Sink {
+    pub(crate) fn new(sample_rate: u32) -> Option<Self> {
+        if !detect_native_atmos_support() {
+            return None;
+        }
+        #[cfg(target_os = "macos")]
+        let handle = unsafe { void_macos_atmos_714_create(sample_rate) };
+        #[cfg(target_os = "windows")]
+        let handle = unsafe { void_windows_atmos_714_create(sample_rate) };
+
+        if handle.is_null() {
+            None
+        } else {
+            Some(Self {
+                handle,
+                sample_rate,
+            })
+        }
+    }
+
+    pub(crate) fn start(&mut self) {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            void_macos_atmos_714_start(self.handle)
+        };
+        #[cfg(target_os = "windows")]
+        let _ = unsafe { void_windows_atmos_714_start(self.handle) };
+    }
+
+    pub(crate) fn pause(&mut self) {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            void_macos_atmos_714_pause(self.handle)
+        };
+        #[cfg(target_os = "windows")]
+        unsafe {
+            void_windows_atmos_714_pause(self.handle)
+        };
+    }
+
+    pub(crate) fn flush(&mut self) {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            void_macos_atmos_714_flush(self.handle)
+        };
+        #[cfg(target_os = "windows")]
+        unsafe {
+            void_windows_atmos_714_flush(self.handle)
+        };
+    }
+
+    pub(crate) fn set_volume(&mut self, volume: f32) {
+        let v = volume.clamp(0.0, 1.0);
+        #[cfg(target_os = "macos")]
+        unsafe {
+            void_macos_atmos_714_set_volume(self.handle, v)
+        };
+        #[cfg(target_os = "windows")]
+        unsafe {
+            void_windows_atmos_714_set_volume(self.handle, v)
+        };
+    }
+
+    pub(crate) fn is_ready_for_more(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            void_macos_atmos_714_is_ready_for_more(self.handle)
+        }
+        #[cfg(target_os = "windows")]
+        unsafe {
+            void_windows_atmos_714_is_ready_for_more(self.handle)
+        }
+    }
+
+    pub(crate) fn has_failed(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            void_macos_atmos_714_has_failed(self.handle)
+        }
+        #[cfg(target_os = "windows")]
+        unsafe {
+            void_windows_atmos_714_has_failed(self.handle)
+        }
+    }
+
+    pub(crate) fn enqueue(&mut self, interleaved_12ch: &[f32]) -> bool {
+        let frames = interleaved_12ch.len() / 12;
+        if frames == 0 {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        unsafe {
+            void_macos_atmos_714_enqueue(self.handle, interleaved_12ch.as_ptr(), frames as u32)
+        }
+        #[cfg(target_os = "windows")]
+        unsafe {
+            void_windows_atmos_714_enqueue(self.handle, interleaved_12ch.as_ptr(), frames as u32)
+        }
+    }
+}
+
+#[cfg(any(
+    all(feature = "max", target_os = "macos", target_arch = "aarch64"),
+    all(feature = "max", target_os = "windows")
+))]
+impl Drop for NativeAtmos714Sink {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            #[cfg(target_os = "macos")]
+            unsafe {
+                void_macos_atmos_714_destroy(self.handle)
+            };
+            #[cfg(target_os = "windows")]
+            unsafe {
+                void_windows_atmos_714_destroy(self.handle)
+            };
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(not(any(
+    all(feature = "max", target_os = "macos", target_arch = "aarch64"),
+    all(feature = "max", target_os = "windows")
+)))]
+pub(crate) struct NativeAtmos714Sink {
+    pub(crate) sample_rate: u32,
+}
+
+#[cfg(not(any(
+    all(feature = "max", target_os = "macos", target_arch = "aarch64"),
+    all(feature = "max", target_os = "windows")
+)))]
+impl NativeAtmos714Sink {
+    pub(crate) fn new(_sample_rate: u32) -> Option<Self> {
+        None
+    }
+    pub(crate) fn start(&mut self) {}
+    pub(crate) fn pause(&mut self) {}
+    pub(crate) fn flush(&mut self) {}
+    pub(crate) fn set_volume(&mut self, _volume: f32) {}
+    pub(crate) fn is_ready_for_more(&self) -> bool {
+        false
+    }
+    pub(crate) fn has_failed(&self) -> bool {
+        true
+    }
+    pub(crate) fn enqueue(&mut self, _interleaved_12ch: &[f32]) -> bool {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,36 +476,22 @@ mod tests {
             AtmosEnginePreference::Native
         );
 
-        // On non-macOS or non-max builds, detect_native_atmos_support() is always false
-        #[cfg(not(all(feature = "max", target_os = "macos", target_arch = "aarch64")))]
+        // On non-macOS-arm64/non-Windows or non-max builds, detect_native_atmos_support() is always false
+        #[cfg(not(any(
+            all(feature = "max", target_os = "macos", target_arch = "aarch64"),
+            all(feature = "max", target_os = "windows")
+        )))]
         assert!(!detect_native_atmos_support());
     }
 
     #[test]
-    fn routes_mka_truehd_and_non_atmos_away_from_native_avfoundation() {
-        // AVFoundation-compatible .m4a E-AC-3 JOC uses Native when enabled & supported
-        assert_eq!(
-            resolve_effective_atmos_engine(
-                AtmosEnginePreference::Native,
-                true,
-                true,
-                "/Music/Track.m4a",
-                false
-            ),
-            Some(AtmosEnginePreference::Native)
-        );
-        assert_eq!(
-            resolve_effective_atmos_engine(
-                AtmosEnginePreference::Native,
-                true,
-                true,
-                "/Music/Track.mp4",
-                false
-            ),
-            Some(AtmosEnginePreference::Native)
-        );
+    fn routes_all_atmos_to_native_when_supported_and_separates_avplayer_from_714() {
+        // AVFoundation-compatible .m4a/.mp4 E-AC-3 JOC
+        assert!(is_avfoundation_compatible_atmos("/Music/Track.m4a", false));
+        assert!(is_avfoundation_compatible_atmos("/Music/Track.mp4", false));
 
-        // Blu-ray TrueHD Atmos (.mka / .mkv / .thd / .mlp) MUST automatically fall back to Vanta
+        // Blu-ray TrueHD Atmos (.mka / .mkv / .thd / .mlp) and raw .ec3 are NOT direct AVPlayer,
+        // but ARE eligible for Native 7.1.4 Spatial Audio when native_supported is true.
         for path in [
             "/Music/01 - Come Together.mka",
             "/Music/Concert.mkv",
@@ -286,6 +499,7 @@ mod tests {
             "/Music/Master.mlp",
             "/Music/Stream.ec3",
         ] {
+            assert!(!is_avfoundation_compatible_atmos(path, true));
             assert_eq!(
                 resolve_effective_atmos_engine(
                     AtmosEnginePreference::Native,
@@ -294,8 +508,8 @@ mod tests {
                     path,
                     true
                 ),
-                Some(AtmosEnginePreference::Vanta),
-                "Expected automatic fallback to Vanta for {path}"
+                Some(AtmosEnginePreference::Native),
+                "Expected Native 7.1.4 eligibility for {path}"
             );
         }
 

@@ -6,6 +6,7 @@ use super::{
             detect_native_atmos_support, sanitize_atmos_engine_preference, AtmosEnginePreference,
         },
         sidecar::{AtmosRenderMode, CavernSupervisor},
+        spatial_brir::AtmosSpatialProfile,
         AudioEngine, EngineCommand,
     },
     UserEvent,
@@ -253,6 +254,20 @@ pub(crate) fn handle(
                 "ok": true,
                 "atmosEngine": effective.as_str(),
                 "nativeAtmosSupported": native_supported,
+            }))
+        }
+        "audio.setAtmosProfile" => {
+            let profile_str = args
+                .get("profile")
+                .and_then(Value::as_str)
+                .unwrap_or("studio");
+            let profile = AtmosSpatialProfile::from_str(profile_str);
+            engine
+                .send(EngineCommand::SetAtmosProfile(profile))
+                .map_err(|e| (e, "InvalidStateError"))?;
+            Ok(json!({
+                "ok": true,
+                "atmosProfile": profile.as_str(),
             }))
         }
         "audio.setBitPerfect" => {

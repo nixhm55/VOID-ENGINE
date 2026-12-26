@@ -1,6 +1,7 @@
 #if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
 
 #import <AVFoundation/AVFoundation.h>
+#import <AudioToolbox/AudioToolbox.h>
 #import <CoreMedia/CoreMedia.h>
 #import <Foundation/Foundation.h>
 #include <math.h>
@@ -360,6 +361,315 @@ bool void_macos_atmos_has_ended(void *handle) {
         VoidMacosAtmosBridge *bridge = (__bridge VoidMacosAtmosBridge *)handle;
         @synchronized(bridge) {
             return bridge.ended ? true : false;
+        }
+    }
+}
+
+// ============================================================================
+// Native 7.1.4 LPCM Spatial Audio Renderer (AVSampleBufferAudioRenderer)
+// Enables Apple Spatial Audio / Dolby Atmos for ALL Atmos formats including
+// Blu-ray TrueHD (.mka/.mkv/.thd/.mlp) and raw .ec3/.eac3 decoded to 12ch 7.1.4.
+// ============================================================================
+
+@interface VoidMacosAtmos714Renderer : NSObject
+@property(nonatomic, strong, nullable) AVSampleBufferAudioRenderer *renderer;
+@property(nonatomic, strong, nullable) AVSampleBufferRenderSynchronizer *synchronizer;
+@property(nonatomic, assign) CMAudioFormatDescriptionRef formatDesc;
+@property(nonatomic, assign) uint32_t sampleRate;
+@property(nonatomic, assign) int64_t enqueuedFrames;
+@property(nonatomic, assign) BOOL playing;
+@property(nonatomic, assign) BOOL failed;
+@property(nonatomic, assign) float volume;
+@end
+
+@implementation VoidMacosAtmos714Renderer
+
+- (nullable instancetype)initWithSampleRate:(uint32_t)sampleRate {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    if (sampleRate < 8000 || sampleRate > 192000) {
+        sampleRate = 48000;
+    }
+    _sampleRate = sampleRate;
+    _enqueuedFrames = 0;
+    _playing = NO;
+    _failed = NO;
+    _volume = 1.0f;
+
+    AudioStreamBasicDescription asbd;
+    memset(&asbd, 0, sizeof(asbd));
+    asbd.mSampleRate = (Float64)sampleRate;
+    asbd.mFormatID = kAudioFormatLinearPCM;
+    asbd.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
+    asbd.mBytesPerPacket = 12 * sizeof(float);
+    asbd.mFramesPerPacket = 1;
+    asbd.mBytesPerFrame = 12 * sizeof(float);
+    asbd.mChannelsPerFrame = 12;
+    asbd.mBitsPerChannel = 32;
+
+    AudioChannelLayout layout;
+    memset(&layout, 0, sizeof(layout));
+    layout.mChannelLayoutTag = kAudioChannelLayoutTag_Atmos_7_1_4;
+
+    CMAudioFormatDescriptionRef fmt = NULL;
+    OSStatus status = CMAudioFormatDescriptionCreate(
+        kCFAllocatorDefault,
+        &asbd,
+        sizeof(layout),
+        &layout,
+        0,
+        NULL,
+        NULL,
+        &fmt
+    );
+    if (status != noErr || fmt == NULL) {
+        return nil;
+    }
+    _formatDesc = fmt;
+
+    AVSampleBufferAudioRenderer *renderer = [[AVSampleBufferAudioRenderer alloc] init];
+    if (renderer == nil) {
+        CFRelease(_formatDesc);
+        _formatDesc = NULL;
+        return nil;
+    }
+    if (@available(macOS 12.0, *)) {
+        if ([renderer respondsToSelector:@selector(setAllowedAudioSpatializationFormats:)]) {
+            renderer.allowedAudioSpatializationFormats = AVAudioSpatializationFormatMultichannel;
+        }
+    }
+    renderer.volume = 1.0f;
+
+    AVSampleBufferRenderSynchronizer *sync = [[AVSampleBufferRenderSynchronizer alloc] init];
+    if (sync == nil) {
+        CFRelease(_formatDesc);
+        _formatDesc = NULL;
+        return nil;
+    }
+    [sync addRenderer:renderer];
+    [sync setRate:0.0f time:kCMTimeZero];
+
+    _renderer = renderer;
+    _synchronizer = sync;
+    return self;
+}
+
+- (void)cleanupLocked {
+    if (self.synchronizer != nil) {
+        self.synchronizer.rate = 0.0f;
+        if (self.renderer != nil) {
+            [self.renderer flush];
+            [self.synchronizer removeRenderer:self.renderer atTime:kCMTimeInvalid completionHandler:nil];
+        }
+    }
+    self.renderer = nil;
+    self.synchronizer = nil;
+    if (self.formatDesc != NULL) {
+        CFRelease(self.formatDesc);
+        self.formatDesc = NULL;
+    }
+    self.playing = NO;
+    self.enqueuedFrames = 0;
+}
+
+- (void)dealloc {
+    [self cleanupLocked];
+}
+
+@end
+
+void *void_macos_atmos_714_create(uint32_t sample_rate) {
+    @autoreleasepool {
+        if (!void_macos_atmos_is_supported()) {
+            return NULL;
+        }
+        VoidMacosAtmos714Renderer *r = [[VoidMacosAtmos714Renderer alloc] initWithSampleRate:sample_rate];
+        if (r == nil) {
+            return NULL;
+        }
+        return (__bridge_retained void *)r;
+    }
+}
+
+void void_macos_atmos_714_destroy(void *handle) {
+    if (handle == NULL) {
+        return;
+    }
+    @autoreleasepool {
+        VoidMacosAtmos714Renderer *r = (__bridge_transfer VoidMacosAtmos714Renderer *)handle;
+        @synchronized(r) {
+            [r cleanupLocked];
+        }
+    }
+}
+
+void void_macos_atmos_714_start(void *handle) {
+    if (handle == NULL) {
+        return;
+    }
+    @autoreleasepool {
+        VoidMacosAtmos714Renderer *r = (__bridge VoidMacosAtmos714Renderer *)handle;
+        @synchronized(r) {
+            if (r.synchronizer != nil && !r.failed) {
+                r.playing = YES;
+                r.synchronizer.rate = 1.0f;
+            }
+        }
+    }
+}
+
+void void_macos_atmos_714_pause(void *handle) {
+    if (handle == NULL) {
+        return;
+    }
+    @autoreleasepool {
+        VoidMacosAtmos714Renderer *r = (__bridge VoidMacosAtmos714Renderer *)handle;
+        @synchronized(r) {
+            r.playing = NO;
+            if (r.synchronizer != nil) {
+                r.synchronizer.rate = 0.0f;
+            }
+        }
+    }
+}
+
+void void_macos_atmos_714_flush(void *handle) {
+    if (handle == NULL) {
+        return;
+    }
+    @autoreleasepool {
+        VoidMacosAtmos714Renderer *r = (__bridge VoidMacosAtmos714Renderer *)handle;
+        @synchronized(r) {
+            if (r.synchronizer != nil && r.renderer != nil) {
+                BOOL wasPlaying = r.playing;
+                r.synchronizer.rate = 0.0f;
+                [r.renderer flush];
+                r.enqueuedFrames = 0;
+                [r.synchronizer setRate:(wasPlaying ? 1.0f : 0.0f) time:kCMTimeZero];
+            }
+        }
+    }
+}
+
+void void_macos_atmos_714_set_volume(void *handle, float volume) {
+    if (handle == NULL || !isfinite(volume)) {
+        return;
+    }
+    if (volume < 0.0f) volume = 0.0f;
+    if (volume > 1.0f) volume = 1.0f;
+    @autoreleasepool {
+        VoidMacosAtmos714Renderer *r = (__bridge VoidMacosAtmos714Renderer *)handle;
+        @synchronized(r) {
+            r.volume = volume;
+            if (r.renderer != nil) {
+                r.renderer.volume = volume;
+            }
+        }
+    }
+}
+
+bool void_macos_atmos_714_is_ready_for_more(void *handle) {
+    if (handle == NULL) {
+        return false;
+    }
+    @autoreleasepool {
+        VoidMacosAtmos714Renderer *r = (__bridge VoidMacosAtmos714Renderer *)handle;
+        @synchronized(r) {
+            if (r.renderer == nil || r.failed) {
+                return false;
+            }
+            if (r.renderer.status == AVQueuedSampleBufferRenderingStatusFailed) {
+                r.failed = YES;
+                return false;
+            }
+            return r.renderer.isReadyForMoreMediaData ? true : false;
+        }
+    }
+}
+
+bool void_macos_atmos_714_has_failed(void *handle) {
+    if (handle == NULL) {
+        return true;
+    }
+    @autoreleasepool {
+        VoidMacosAtmos714Renderer *r = (__bridge VoidMacosAtmos714Renderer *)handle;
+        @synchronized(r) {
+            if (r.renderer == nil) {
+                return true;
+            }
+            if (r.renderer.status == AVQueuedSampleBufferRenderingStatusFailed) {
+                r.failed = YES;
+            }
+            return r.failed ? true : false;
+        }
+    }
+}
+
+bool void_macos_atmos_714_enqueue(void *handle, const float *interleaved_12ch, uint32_t frame_count) {
+    if (handle == NULL || interleaved_12ch == NULL || frame_count == 0) {
+        return false;
+    }
+    @autoreleasepool {
+        VoidMacosAtmos714Renderer *r = (__bridge VoidMacosAtmos714Renderer *)handle;
+        @synchronized(r) {
+            if (r.renderer == nil || r.formatDesc == NULL || r.failed) {
+                return false;
+            }
+            if (r.renderer.status == AVQueuedSampleBufferRenderingStatusFailed) {
+                r.failed = YES;
+                return false;
+            }
+
+            size_t byteLen = (size_t)frame_count * 12 * sizeof(float);
+            CMBlockBufferRef blockBuf = NULL;
+            OSStatus status = CMBlockBufferCreateWithMemoryBlock(
+                kCFAllocatorDefault,
+                NULL,
+                byteLen,
+                kCFAllocatorDefault,
+                NULL,
+                0,
+                byteLen,
+                0,
+                &blockBuf
+            );
+            if (status != kCMBlockBufferNoErr || blockBuf == NULL) {
+                return false;
+            }
+
+            status = CMBlockBufferReplaceDataBytes(interleaved_12ch, blockBuf, 0, byteLen);
+            if (status != kCMBlockBufferNoErr) {
+                CFRelease(blockBuf);
+                return false;
+            }
+
+            CMTime pts = CMTimeMake(r.enqueuedFrames, (int32_t)r.sampleRate);
+            CMSampleBufferRef sampleBuf = NULL;
+            status = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+                kCFAllocatorDefault,
+                blockBuf,
+                r.formatDesc,
+                (CMItemCount)frame_count,
+                pts,
+                NULL,
+                &sampleBuf
+            );
+            CFRelease(blockBuf);
+            if (status != noErr || sampleBuf == NULL) {
+                return false;
+            }
+
+            [r.renderer enqueueSampleBuffer:sampleBuf];
+            CFRelease(sampleBuf);
+            r.enqueuedFrames += (int64_t)frame_count;
+
+            if (r.renderer.status == AVQueuedSampleBufferRenderingStatusFailed) {
+                r.failed = YES;
+                return false;
+            }
+            return true;
         }
     }
 }

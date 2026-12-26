@@ -95,6 +95,9 @@
     setAtmosEngine(engine) {
       return call('audio.setAtmosEngine', { engine: String(engine || 'vanta') });
     },
+    setAtmosProfile(profile) {
+      return call('audio.setAtmosProfile', { profile: String(profile || 'studio') });
+    },
     setBitPerfect(enabled) {
       return call('audio.setBitPerfect', { enabled: Boolean(enabled) });
     },

@@ -1,6 +1,7 @@
 use super::{
     dsd::{probe_dsd, DsdDecoder, DsdInfo, DsdOutputMode},
     sidecar::{AtmosMetadata, AtmosRenderMode, CavernSupervisor},
+    spatial_brir::{AtmosSpatialProfile, SpatialBrirRenderer},
     stream::{
         normalize_local_source, AudioStream, BufferMetrics, StreamSpec, DEFAULT_STREAM_CACHE_BYTES,
         DSD_STREAM_CACHE_BYTES,
@@ -59,6 +60,8 @@ impl ActiveDecoder {
         bit_perfect: bool,
         supported_device_rates: &[u32],
         atmos_mode: AtmosRenderMode,
+        atmos_profile: AtmosSpatialProfile,
+        prefer_714: bool,
     ) -> io::Result<(Self, DecodedTrackInfo)> {
         let mut probe_spec = spec.clone();
         let lower = spec.source.to_ascii_lowercase();
@@ -101,7 +104,16 @@ impl ActiveDecoder {
         // 2. Check Dolby Atmos (E-AC-3 JOC or Lossless TrueHD/MLP in raw, MP4, or Matroska)
         if let Some(atmos_kind) = detect_atmos(&mut stream, &lower)? {
             let supervisor = CavernSupervisor::global();
-            supervisor.set_mode(atmos_mode, 1.0, 1.0)?;
+            // Use discrete 12-channel 7.1.4 output from Cavern for Binaural (VANTA Studio BRIR)
+            // and for Native 7.1.4 OS Spatial Audio, preserving full 16+ object trajectories.
+            let requested_sidecar_mode = if prefer_714
+                || matches!(atmos_mode, AtmosRenderMode::Binaural | AtmosRenderMode::Layout714)
+            {
+                AtmosRenderMode::Layout714
+            } else {
+                atmos_mode
+            };
+            supervisor.set_mode(requested_sidecar_mode, 1.0, 1.0)?;
             let meta = if !spec.is_remote() {
                 let normalized = normalize_local_source(&spec.source)?;
                 let normalized_str = normalized.to_string_lossy();
@@ -113,6 +125,12 @@ impl ActiveDecoder {
             };
             let duration_sec = if meta.total_samples > 0 && meta.sample_rate > 0 {
                 Some(meta.total_samples as f64 / meta.sample_rate as f64)
+            } else {
+                None
+            };
+            let is_714 = meta.channels == 12;
+            let brir = if is_714 {
+                Some(SpatialBrirRenderer::new(meta.sample_rate, atmos_profile))
             } else {
                 None
             };
@@ -135,7 +153,9 @@ impl ActiveDecoder {
                 Self::Atmos(AtmosSidecarDecoder {
                     meta,
                     samples_decoded: 0,
-                    scratch: Vec::with_capacity(4096 * 2),
+                    is_714,
+                    brir,
+                    scratch: Vec::with_capacity(if is_714 { 4096 * 12 } else { 4096 * 2 }),
                 }),
                 info,
             ));
@@ -170,6 +190,23 @@ impl ActiveDecoder {
             Self::Symphonia(dec) => dec.position_sec(),
             Self::Dsd(dec) => dec.position_sec(),
             Self::Atmos(dec) => dec.position_sec(),
+        }
+    }
+
+    pub(crate) fn decode_frames_714(&mut self, out_12ch: &mut [f32]) -> io::Result<usize> {
+        match self {
+            Self::Atmos(dec) => dec.decode_frames_714(out_12ch),
+            _ => Ok(0),
+        }
+    }
+
+    pub(crate) fn is_atmos_714(&self) -> bool {
+        matches!(self, Self::Atmos(dec) if dec.is_714)
+    }
+
+    pub(crate) fn set_atmos_profile(&mut self, profile: AtmosSpatialProfile) {
+        if let Self::Atmos(dec) = self {
+            dec.set_spatial_profile(profile);
         }
     }
 
@@ -348,6 +385,8 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
 pub(crate) struct AtmosSidecarDecoder {
     meta: AtmosMetadata,
     samples_decoded: i64,
+    is_714: bool,
+    brir: Option<SpatialBrirRenderer>,
     scratch: Vec<f32>,
 }
 
@@ -357,6 +396,32 @@ impl AtmosSidecarDecoder {
         if max_frames == 0 {
             return Ok(0);
         }
+        if self.is_714 {
+            let has_more = CavernSupervisor::global().read_pcm_frames_channels(
+                max_frames,
+                12,
+                false,
+                &mut self.scratch,
+            )?;
+            if !has_more || self.scratch.is_empty() {
+                return Ok(0);
+            }
+            let frames = (self.scratch.len() / 12).min(out_stereo.len() / 2);
+            if frames == 0 {
+                return Ok(0);
+            }
+            if let Some(brir) = self.brir.as_mut() {
+                brir.render_714_to_stereo(
+                    &self.scratch[..frames * 12],
+                    &mut out_stereo[..frames * 2],
+                );
+            } else {
+                out_stereo[..frames * 2].fill(0.0);
+            }
+            self.samples_decoded += frames as i64;
+            return Ok(frames);
+        }
+
         let has_more = CavernSupervisor::global().read_pcm_frames(max_frames, &mut self.scratch)?;
         if !has_more || self.scratch.is_empty() {
             return Ok(0);
@@ -368,10 +433,43 @@ impl AtmosSidecarDecoder {
         Ok(frames)
     }
 
+    fn decode_frames_714(&mut self, out_12ch: &mut [f32]) -> io::Result<usize> {
+        if !self.is_714 {
+            return Ok(0);
+        }
+        let max_frames = (out_12ch.len() / 12) as u32;
+        if max_frames == 0 {
+            return Ok(0);
+        }
+        let has_more = CavernSupervisor::global().read_pcm_frames_channels(
+            max_frames,
+            12,
+            false,
+            &mut self.scratch,
+        )?;
+        if !has_more || self.scratch.is_empty() {
+            return Ok(0);
+        }
+        let frames = (self.scratch.len() / 12).min(out_12ch.len() / 12);
+        let floats = frames * 12;
+        out_12ch[..floats].copy_from_slice(&self.scratch[..floats]);
+        self.samples_decoded += frames as i64;
+        Ok(frames)
+    }
+
+    fn set_spatial_profile(&mut self, profile: AtmosSpatialProfile) {
+        if let Some(brir) = self.brir.as_mut() {
+            brir.set_profile(profile);
+        }
+    }
+
     fn seek_sec(&mut self, sec: f64) -> io::Result<()> {
         let sr = self.meta.sample_rate.max(48_000) as f64;
         let sample = (sec.max(0.0) * sr) as i64;
         CavernSupervisor::global().seek(sample)?;
+        if let Some(brir) = self.brir.as_mut() {
+            brir.reset();
+        }
         self.samples_decoded = sample;
         Ok(())
     }
