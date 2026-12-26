@@ -1,3 +1,5 @@
+use std::path::Path;
+
 fn main() {
     println!("cargo:rerun-if-changed=src/native_bridge/audio/macos_atmos.m");
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_OS");
@@ -12,9 +14,28 @@ fn main() {
         cc::Build::new()
             .file("src/native_bridge/audio/macos_atmos.m")
             .flag("-fobjc-arc")
+            .cargo_metadata(false)
             .compile("void_macos_atmos");
-        println!("cargo:rustc-link-lib=framework=AVFoundation");
-        println!("cargo:rustc-link-lib=framework=CoreMedia");
-        println!("cargo:rustc-link-lib=framework=Foundation");
+
+        let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR not set by Cargo");
+        let archive = Path::new(&out_dir).join("libvoid_macos_atmos.a");
+        assert!(
+            archive.is_file(),
+            "Expected static archive at {}",
+            archive.display()
+        );
+
+        // Cargo only applies `cargo:rustc-link-lib` to the `[lib]` target when a
+        // package defines both `[lib]` and `[[bin]]`. Since `src/main.rs` compiles
+        // `mod native_bridge;` directly without linking `libvoid.rlib`, we must
+        // pass the static archive and Apple frameworks via `cargo:rustc-link-arg`
+        // so `--bin void` (and tests) actually receive them at link time.
+        println!("cargo:rustc-link-arg={}", archive.display());
+        println!("cargo:rustc-link-arg=-framework");
+        println!("cargo:rustc-link-arg=AVFoundation");
+        println!("cargo:rustc-link-arg=-framework");
+        println!("cargo:rustc-link-arg=CoreMedia");
+        println!("cargo:rustc-link-arg=-framework");
+        println!("cargo:rustc-link-arg=Foundation");
     }
 }
