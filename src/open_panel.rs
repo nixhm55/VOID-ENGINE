@@ -102,7 +102,7 @@ pub(crate) fn pick_folder_at(message: &str, suggested_dir: Option<&str>) -> Opti
 #[cfg(feature = "audio")]
 pub(crate) fn pick_audio_files(
     multiple: bool,
-    directories: bool,
+    folders_only: bool,
     allowed_extensions: &[&str],
 ) -> Vec<String> {
     unsafe {
@@ -115,12 +115,16 @@ pub(crate) fn pick_audio_files(
             return Vec::new();
         }
 
-        send_bool_arg(panel, selector(c"setCanChooseFiles:"), 1);
+        // Mixed file+folder picker (`folders_only == false`) enables BOTH files and
+        // directories so single-clicking a folder and clicking Open imports it
+        // recursively while double-clicking navigates inside.
+        // Dedicated folder picker (`folders_only == true`) selects directories only.
         send_bool_arg(
             panel,
-            selector(c"setCanChooseDirectories:"),
-            if directories { 1 } else { 0 },
+            selector(c"setCanChooseFiles:"),
+            if folders_only { 0 } else { 1 },
         );
+        send_bool_arg(panel, selector(c"setCanChooseDirectories:"), 1);
         send_bool_arg(
             panel,
             selector(c"setAllowsMultipleSelection:"),
@@ -135,17 +139,17 @@ pub(crate) fn pick_audio_files(
             send_object_arg(panel, selector(c"setPrompt:"), prompt);
             send_void(prompt, selector(c"release"));
         }
-        let text = nsstring(if directories {
-            "Choose audio files or folders"
+        let text = nsstring(if folders_only {
+            "Choose music folders"
         } else {
-            "Choose audio files"
+            "Choose audio files or folders"
         });
         if !text.is_null() {
             send_object_arg(panel, selector(c"setMessage:"), text);
             send_void(text, selector(c"release"));
         }
 
-        if !allowed_extensions.is_empty() {
+        if !folders_only && !allowed_extensions.is_empty() {
             let arr_class = objc_getClass(c"NSMutableArray".as_ptr());
             if !arr_class.is_null() {
                 let arr = send_object(

@@ -627,9 +627,9 @@ internal sealed class DecoderSession : IDisposable
 {
     private const int DefaultSampleRate = 48000;
     private const int UpdateRate = 1024;
-    // -6 dB object-mix headroom so summed 16-object Dolby Atmos peaks & LFE hits
-    // stay spacious and natural without slamming into 0 dBFS.
-    private const float ObjectMixHeadroom = 0.5f;
+    // Light -1.4 dB mix headroom for 2ch fallback modes (7.1.4 runs at unity 1.0)
+    // so VANTA Atmos loudness matches Native Atmos without double attenuation.
+    private const float ObjectMixHeadroom = 0.85f;
 
     private static readonly object TempDirsLock = new();
     private static readonly HashSet<string> ActiveTempDirs = new(StringComparer.Ordinal);
@@ -1843,15 +1843,15 @@ internal sealed class DecoderSession : IDisposable
     }
 
     /// <summary>
-    /// Transparent soft peak limiter: strictly linear for |s| &lt;= 0.92, then
-    /// smooth tanh knee asymptoting cleanly to 0.995 so summed 16-object transients
+    /// Transparent soft peak limiter: strictly linear for |s| &lt;= 0.90, then
+    /// smooth tanh knee asymptoting cleanly to 0.985 so summed 16-object transients
     /// and LFE hits never hard-clip.
     /// </summary>
     internal static float SoftLimitSample(float s)
     {
         if (!float.IsFinite(s)) return 0.0f;
-        const float knee = 0.92f;
-        const float headroom = 0.075f;
+        const float knee = 0.90f;
+        const float headroom = 0.085f;
         float abs = MathF.Abs(s);
         if (abs <= knee)
         {
@@ -2371,14 +2371,14 @@ internal static class Program
                 return 1;
             }
 
-            // Verify soft peak limiter: strictly linear <= 0.92, smooth compression > 0.92 without hard clipping
+            // Verify soft peak limiter: strictly linear <= 0.90, smooth compression > 0.90 to ceiling 0.985
             float lin = DecoderSession.SoftLimitSample(0.75f);
-            float kneeEdge = DecoderSession.SoftLimitSample(-0.92f);
+            float kneeEdge = DecoderSession.SoftLimitSample(-0.90f);
             float soft1 = DecoderSession.SoftLimitSample(1.25f);
             float soft2 = DecoderSession.SoftLimitSample(3.0f);
             float nanOut = DecoderSession.SoftLimitSample(float.NaN);
-            if (lin != 0.75f || kneeEdge != -0.92f || nanOut != 0.0f
-                || !(soft1 > 0.92f && soft1 < soft2 && soft2 < 1.0f))
+            if (lin != 0.75f || kneeEdge != -0.90f || nanOut != 0.0f
+                || !(soft1 > 0.90f && soft1 < soft2 && soft2 <= 0.985f))
             {
                 Console.Error.WriteLine(
                     $"[cavern-sidecar] self-test FAILED: soft limiter check failed (lin={lin}, soft1={soft1}, soft2={soft2})");
@@ -2428,7 +2428,7 @@ internal static class Program
             }
 
             Console.Error.WriteLine(
-                $"[cavern-sidecar] self-test OK: Cavern {Listener.Version}, verified stereo/binaural + 12ch 7.1.4 PCM, -6 dB headroom + tanh soft limiter, zero-ffmpeg Matroska TrueHD demux, and bundled truehdd resolution.");
+                $"[cavern-sidecar] self-test OK: Cavern {Listener.Version}, verified stereo/binaural + 12ch 7.1.4 PCM, matched loudness + 0.985 tanh soft limiter, zero-ffmpeg Matroska TrueHD demux, and bundled truehdd resolution.");
             return 0;
         }
         catch (Exception ex)

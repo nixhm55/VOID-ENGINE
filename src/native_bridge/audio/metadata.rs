@@ -30,7 +30,7 @@ use symphonia::core::{
 
 pub(crate) const SUPPORTED_AUDIO_EXTENSIONS: &[&str] = &[
     "dsf", "dff", "m4a", "ec3", "eac3", "thd", "mlp", "mka", "mkv", "flac", "wav", "aiff", "aif",
-    "mp3", "mp4", "aac", "ogg", "opus", "alac",
+    "mp3", "mp4", "aac", "ogg", "opus", "alac", "wv",
 ];
 
 const MAX_SCAN_DEPTH: usize = 16;
@@ -965,12 +965,13 @@ pub(crate) fn is_supported_audio_extension(path: &Path) -> bool {
 }
 
 /// Expands a list of OS file/directory paths into deduplicated, sorted absolute
-/// audio file paths, filtering out OS junk (`.DS_Store`, `Icon\r`, `.m3u`, etc.),
-/// non-audio extensions, symlinks, and 0-byte files.
+/// audio file paths, filtering out OS junk (`.DS_Store`, `Icon\r`, `._*`, etc.),
+/// non-audio extensions, symlink loops, and 0-byte files.
 pub(crate) fn collect_audio_paths<P: AsRef<Path>>(inputs: &[P]) -> Vec<String> {
     let mut collected = BTreeSet::new();
+    let mut visited_dirs = std::collections::HashSet::new();
     for raw in inputs {
-        collect_entry(raw.as_ref(), 0, &mut collected);
+        collect_entry(raw.as_ref(), 0, &mut visited_dirs, &mut collected);
         if collected.len() >= MAX_SCAN_FILES {
             break;
         }
@@ -978,24 +979,43 @@ pub(crate) fn collect_audio_paths<P: AsRef<Path>>(inputs: &[P]) -> Vec<String> {
     collected.into_iter().collect()
 }
 
-fn collect_entry(path: &Path, depth: usize, out: &mut BTreeSet<String>) {
+fn collect_entry(
+    path: &Path,
+    depth: usize,
+    visited_dirs: &mut std::collections::HashSet<PathBuf>,
+    out: &mut BTreeSet<String>,
+) {
     if depth > MAX_SCAN_DEPTH || out.len() >= MAX_SCAN_FILES {
         return;
     }
-    let Ok(meta) = fs::symlink_metadata(path) else {
+    let Ok(sym_meta) = fs::symlink_metadata(path) else {
         return;
     };
-    if meta.file_type().is_symlink() {
+    // Reject nested symlinks to guarantee zero symlink loops; if the user explicitly
+    // picked a symlinked root folder at depth 0, follow it once with canonical cycle tracking.
+    if depth > 0 && sym_meta.file_type().is_symlink() {
         return;
     }
+    let meta = if sym_meta.file_type().is_symlink() {
+        let Ok(target_meta) = fs::metadata(path) else {
+            return;
+        };
+        target_meta
+    } else {
+        sym_meta
+    };
     if meta.is_dir() {
+        let canonical_dir = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if !visited_dirs.insert(canonical_dir) {
+            return;
+        }
         let Ok(entries) = fs::read_dir(path) else {
             return;
         };
         let mut children: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
         children.sort();
         for child in children {
-            collect_entry(&child, depth + 1, out);
+            collect_entry(&child, depth + 1, visited_dirs, out);
             if out.len() >= MAX_SCAN_FILES {
                 break;
             }
@@ -1395,6 +1415,8 @@ mod tests {
         let nested = root.join("Album").join("Disc 1");
         fs::create_dir_all(&nested).unwrap();
 
+        let deep = nested.join("Bonus");
+        fs::create_dir_all(&deep).unwrap();
         let valid_files = [
             root.join("01.dsf"),
             root.join("02.ec3"),
@@ -1402,18 +1424,32 @@ mod tests {
             nested.join("04.m4a"),
             nested.join("05.aiff"),
             nested.join("06.ogg"),
+            deep.join("07.mka"),
+            deep.join("08.wv"),
+            deep.join("09.thd"),
         ];
         for path in &valid_files {
             fs::write(path, b"audio-bytes").unwrap();
         }
 
-        // Empty audio file & OS junk / non-audio files must be skipped.
+        // Empty audio file, artwork, logs, cues, and OS junk must be skipped.
         fs::write(root.join("empty.flac"), b"").unwrap();
         fs::write(root.join(".DS_Store"), b"junk").unwrap();
         fs::write(root.join("Icon\r"), b"junk").unwrap();
+        fs::write(root.join("cover.jpg"), b"img").unwrap();
+        fs::write(nested.join("front.png"), b"img").unwrap();
+        fs::write(nested.join("banner.webp"), b"img").unwrap();
         fs::write(nested.join("._03.flac"), b"junk").unwrap();
+        fs::write(nested.join("album.cue"), b"REM").unwrap();
+        fs::write(nested.join("rip.log"), b"log").unwrap();
+        fs::write(nested.join("info.nfo"), b"nfo").unwrap();
         fs::write(nested.join("playlist.m3u"), b"#EXTM3U").unwrap();
         fs::write(nested.join("readme.txt"), b"notes").unwrap();
+
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::symlink(&root, deep.join("loop-back"));
+        }
 
         let collected = collect_audio_paths(&[root.clone(), valid_files[0].clone()]);
         assert_eq!(collected.len(), valid_files.len());
@@ -1423,9 +1459,17 @@ mod tests {
         assert!(collected.iter().any(|p| p.ends_with("04.m4a")));
         assert!(collected.iter().any(|p| p.ends_with("05.aiff")));
         assert!(collected.iter().any(|p| p.ends_with("06.ogg")));
+        assert!(collected.iter().any(|p| p.ends_with("07.mka")));
+        assert!(collected.iter().any(|p| p.ends_with("08.wv")));
+        assert!(collected.iter().any(|p| p.ends_with("09.thd")));
         assert!(!collected.iter().any(|p| p.ends_with("empty.flac")));
         assert!(!collected.iter().any(|p| p.contains(".DS_Store")));
         assert!(!collected.iter().any(|p| p.contains("._03.flac")));
+        assert!(!collected.iter().any(|p| p.ends_with("cover.jpg")));
+        assert!(!collected.iter().any(|p| p.ends_with("front.png")));
+        assert!(!collected.iter().any(|p| p.ends_with("banner.webp")));
+        assert!(!collected.iter().any(|p| p.ends_with("album.cue")));
+        assert!(!collected.iter().any(|p| p.ends_with("rip.log")));
 
         let _ = fs::remove_dir_all(&root);
     }

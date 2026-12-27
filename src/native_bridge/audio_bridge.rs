@@ -62,9 +62,7 @@ pub(crate) fn expand_dropped_audio_paths(paths: &[std::path::PathBuf]) -> Vec<St
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
     bookmarks::record_bookmarks_for_paths(&raw_strs);
-    let expanded = metadata::collect_audio_paths(paths);
-    bookmarks::record_bookmarks_for_paths(&expanded);
-    expanded
+    metadata::collect_audio_paths(paths)
 }
 
 fn verify_origin(origin: &str) -> Result<(), (String, &'static str)> {
@@ -347,15 +345,16 @@ pub(crate) fn handle(
             serde_json::to_value(meta)
                 .map_err(|e| (format!("Failed to serialize metadata: {e}"), "OperationError"))
         }
-        "audio.pickFiles" => {
+        "audio.pickFiles" | "audio.pickFolders" => {
             let multiple = args
                 .get("multiple")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            let directories = args
-                .get("directories")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let directories = method == "audio.pickFolders"
+                || args
+                    .get("directories")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
             let (tx, rx) = std::sync::mpsc::channel();
             proxy
                 .send_event(UserEvent::PickAudioFiles {
@@ -377,13 +376,8 @@ pub(crate) fn handle(
                     ));
                 }
             };
-            let raw_strs: Vec<String> = raw_paths
-                .iter()
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect();
-            bookmarks::record_bookmarks_for_paths(&raw_strs);
+            bookmarks::record_bookmarks_for_paths(&raw_paths);
             let expanded = metadata::collect_audio_paths(&raw_paths);
-            bookmarks::record_bookmarks_for_paths(&expanded);
             Ok(Value::Array(
                 expanded.into_iter().map(Value::String).collect(),
             ))

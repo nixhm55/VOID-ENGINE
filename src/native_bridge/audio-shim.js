@@ -136,6 +136,12 @@
       };
       return call('audio.pickFiles', payload);
     },
+    pickFolders(options = {}) {
+      const payload = {
+        multiple: options && typeof options.multiple === 'boolean' ? options.multiple : true,
+      };
+      return call('audio.pickFolders', payload);
+    },
     on,
     off,
     onStateChange(cb) { return on('stateChange', cb); },

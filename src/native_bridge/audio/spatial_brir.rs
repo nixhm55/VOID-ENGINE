@@ -228,20 +228,32 @@ impl LinkwitzRiley4Lpf {
 }
 
 /// Transparent soft peak limiter: linear for `|s| <= 0.90`, smooth `tanh` knee above `0.90`
-/// with a hard safety ceiling of `0.99`.
+/// with a hard safety ceiling of `0.985` (~ -0.13 dBFS) to prevent inter-sample clipping.
 #[inline(always)]
 pub(crate) fn soft_limit_atmos(s: f32) -> f32 {
     if !s.is_finite() {
         return 0.0;
     }
     const KNEE: f32 = 0.90;
-    const HEADROOM: f32 = 0.09; // asymptotes smoothly to 0.99
+    const CEILING: f32 = 0.985;
+    const HEADROOM: f32 = CEILING - KNEE; // 0.085 — asymptotes smoothly to 0.985
     let abs = s.abs();
     if abs <= KNEE {
         return s;
     }
     let sign = if s < 0.0 { -1.0 } else { 1.0 };
-    (sign * (KNEE + HEADROOM * ((abs - KNEE) / HEADROOM).tanh())).clamp(-0.99, 0.99)
+    (sign * (KNEE + HEADROOM * ((abs - KNEE) / HEADROOM).tanh())).clamp(-CEILING, CEILING)
+}
+
+/// Per-profile calibrated makeup gain applied after diffuse-field RMS BRIR normalization
+/// so VANTA Dolby Atmos matches macOS Native Dolby Atmos (`AVPlayer`) loudness.
+#[inline(always)]
+fn profile_makeup_gain(profile: AtmosSpatialProfile) -> f32 {
+    match profile {
+        AtmosSpatialProfile::Intimate => 1.24,
+        AtmosSpatialProfile::Studio => 1.30,
+        AtmosSpatialProfile::Cinema => 1.36,
+    }
 }
 
 /// Cross-platform VANTA Studio BRIR 3D Spatial Renderer.
@@ -433,8 +445,7 @@ impl SpatialBrirRenderer {
         self.fft.fft_inplace(&mut self.ifft_l, true);
         self.fft.fft_inplace(&mut self.ifft_r, true);
 
-        // -6 dB internal headroom (0.5) before soft peak limiting
-        const HEADROOM_GAIN: f32 = 0.50;
+        let makeup_gain = profile_makeup_gain(self.profile);
         const LFE_SUM_GAIN: f32 = 0.70710678; // -3 dB into each ear = unity acoustic sum
 
         for i in 0..BLOCK_SIZE {
@@ -446,8 +457,8 @@ impl SpatialBrirRenderer {
             let lfe = lfe_aligned * LFE_SUM_GAIN;
 
             // Overlap-save valid output is the second half [BLOCK_SIZE..FFT_SIZE]
-            let l = (self.ifft_l[BLOCK_SIZE + i].re + lfe) * HEADROOM_GAIN;
-            let r = (self.ifft_r[BLOCK_SIZE + i].re + lfe) * HEADROOM_GAIN;
+            let l = self.ifft_l[BLOCK_SIZE + i].re * makeup_gain + lfe;
+            let r = self.ifft_r[BLOCK_SIZE + i].re * makeup_gain + lfe;
             out_stereo.push(soft_limit_atmos(l));
             out_stereo.push(soft_limit_atmos(r));
         }
@@ -867,8 +878,53 @@ mod tests {
                 a.max(v.abs())
             });
             assert!(
-                peak <= 0.991 && peak > 0.2,
-                "profile {profile:?}: expected clean non-clipping peak <= 0.99, got {peak}"
+                peak <= 0.986 && peak > 0.5,
+                "profile {profile:?}: expected clean non-clipping peak <= 0.985, got {peak}"
+            );
+        }
+    }
+
+    #[test]
+    fn brir_loudness_matches_unity_target_across_profiles_without_clipping() {
+        // Linear pass-through below soft-limiter knee and strict ceiling above knee
+        assert!((soft_limit_atmos(0.85) - 0.85).abs() < 1e-6);
+        assert!(soft_limit_atmos(4.0) <= 0.985 && soft_limit_atmos(4.0) > 0.98);
+        assert!(soft_limit_atmos(-4.0) >= -0.985 && soft_limit_atmos(-4.0) < -0.98);
+
+        // Nominal front L/R bed at -12 dBFS (amp = 0.25) should render near unity RMS
+        // rather than being attenuated by -6 dB.
+        let total_frames = BLOCK_SIZE * 8;
+        let mut bed = vec![0.0f32; total_frames * 12];
+        for i in 0..total_frames {
+            let t = i as f32 / 48_000.0;
+            let s_l = (2.0 * std::f32::consts::PI * 500.0 * t).sin() * 0.25;
+            let s_r = (2.0 * std::f32::consts::PI * 750.0 * t).sin() * 0.25;
+            bed[i * 12] = s_l;     // FL
+            bed[i * 12 + 1] = s_r; // FR
+        }
+        let input_rms = (0.25f32 * 0.25 / 2.0).sqrt(); // ~0.1768
+
+        for profile in [
+            AtmosSpatialProfile::Intimate,
+            AtmosSpatialProfile::Studio,
+            AtmosSpatialProfile::Cinema,
+        ] {
+            let mut renderer = SpatialBrirRenderer::new(48_000, profile);
+            let mut out = Vec::new();
+            let n = renderer.process_714(&bed, &mut out);
+            assert_eq!(n, total_frames);
+
+            // Measure steady-state RMS after initial 2-block BRIR fill
+            let steady = &out[(BLOCK_SIZE * 2 * 2)..];
+            let peak = steady.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+            let rms = (steady.iter().map(|v| v * v).sum::<f32>() / steady.len() as f32).sqrt();
+            assert!(
+                peak <= 0.985,
+                "profile {profile:?}: unexpected clipping peak {peak}"
+            );
+            assert!(
+                rms >= input_rms * 0.85 && rms <= input_rms * 2.2,
+                "profile {profile:?}: expected calibrated loudness near unity (in_rms={input_rms:.4}), got out_rms={rms:.4}"
             );
         }
     }
