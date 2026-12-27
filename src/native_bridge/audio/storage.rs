@@ -145,6 +145,10 @@ fn audio_prefs_file_path() -> PathBuf {
     app_data_dir().join("audio-prefs.json")
 }
 
+pub(crate) fn bookmarks_file_path() -> PathBuf {
+    app_data_dir().join("bookmarks.json")
+}
+
 /// Atomically writes `content` to `target` via temp file + fsync + rename so
 /// crashes or abrupt quits never leave a truncated or corrupted JSON file.
 pub(crate) fn atomic_write_string(target: &Path, content: &str) -> Result<(), String> {

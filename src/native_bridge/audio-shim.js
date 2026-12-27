@@ -125,6 +125,10 @@
     loadLibrary() {
       return call('audio.loadLibrary');
     },
+    grantFolderAccess(suggestedDir) {
+      const dir = typeof suggestedDir === 'string' && suggestedDir.trim() ? suggestedDir.trim() : null;
+      return call('audio.grantFolderAccess', { suggestedDir: dir });
+    },
     pickFiles(options = {}) {
       const payload = {
         multiple: options && typeof options.multiple === 'boolean' ? options.multiple : true,

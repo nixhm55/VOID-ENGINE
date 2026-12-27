@@ -79,6 +79,9 @@ if profile == "max":
     extra = (
         "<key>NSLocationUsageDescription</key><string>VOID uses location for websites you choose to use.</string>\n"
         "<key>NSBluetoothAlwaysUsageDescription</key><string>VOID connects to Bluetooth devices when you choose to use a website feature.</string>\n"
+        "<key>NSDocumentsFolderUsageDescription</key><string>VOID accesses audio files and folders you choose from Documents.</string>\n"
+        "<key>NSDownloadsFolderUsageDescription</key><string>VOID accesses audio files and folders you choose from Downloads.</string>\n"
+        "<key>NSDesktopFolderUsageDescription</key><string>VOID accesses audio files and folders you choose from Desktop.</string>\n"
     )
 info = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

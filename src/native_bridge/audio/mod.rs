@@ -1,3 +1,4 @@
+pub(crate) mod bookmarks;
 pub(crate) mod decoder;
 pub(crate) mod dsd;
 pub(crate) mod dsp;

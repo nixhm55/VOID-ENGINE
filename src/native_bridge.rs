@@ -59,6 +59,11 @@ pub(crate) fn configure_audio(dolby_atmos: bool, app_name: &str) {
 }
 
 #[cfg(all(feature = "max", feature = "audio", not(target_os = "android")))]
+pub(crate) fn restore_audio_bookmarks() {
+    audio_bridge::restore_bookmarks();
+}
+
+#[cfg(all(feature = "max", feature = "audio", not(target_os = "android")))]
 pub(crate) fn webview_data_dir() -> std::path::PathBuf {
     audio_bridge::webview_data_dir()
 }
@@ -188,6 +193,12 @@ pub(crate) enum UserEvent {
         multiple: bool,
         directories: bool,
         response: std::sync::mpsc::Sender<Vec<String>>,
+    },
+    /// Native audio folder access grant picker (creates persistent Security-Scoped Bookmark).
+    #[cfg(all(feature = "audio", not(target_os = "android")))]
+    GrantAudioFolderAccess {
+        suggested_dir: Option<String>,
+        response: std::sync::mpsc::Sender<Option<String>>,
     },
     /// Native OS drag-and-drop file paths (`max` profile only).
     #[cfg(all(feature = "max", feature = "audio", not(target_os = "android")))]

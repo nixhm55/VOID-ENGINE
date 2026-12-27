@@ -27,6 +27,11 @@ const NS_MODAL_RESPONSE_OK: isize = 1;
 
 #[cfg(feature = "filesystem")]
 pub(crate) fn pick_folder(message: &str) -> Option<String> {
+    pick_folder_at(message, None)
+}
+
+#[cfg(any(feature = "filesystem", feature = "audio"))]
+pub(crate) fn pick_folder_at(message: &str, suggested_dir: Option<&str>) -> Option<String> {
     unsafe {
         let class = objc_getClass(c"NSOpenPanel".as_ptr());
         if class.is_null() {
@@ -46,7 +51,21 @@ pub(crate) fn pick_folder(message: &str) -> Option<String> {
         send_bool_arg(panel, selector(c"setResolvesAliases:"), 1);
         send_bool_arg(panel, selector(c"setShowsHiddenFiles:"), 0);
 
-        let prompt = nsstring("Share");
+        if let Some(dir) = suggested_dir.map(str::trim).filter(|s| !s.is_empty()) {
+            let url_cls = objc_getClass(c"NSURL".as_ptr());
+            if !url_cls.is_null() {
+                let dir_ns = nsstring(dir);
+                if !dir_ns.is_null() {
+                    let dir_url = send_object_arg(url_cls, selector(c"fileURLWithPath:"), dir_ns);
+                    if !dir_url.is_null() {
+                        send_object_arg(panel, selector(c"setDirectoryURL:"), dir_url);
+                    }
+                    send_void(dir_ns, selector(c"release"));
+                }
+            }
+        }
+
+        let prompt = nsstring("Grant Access");
         if !prompt.is_null() {
             send_object_arg(panel, selector(c"setPrompt:"), prompt);
             send_void(prompt, selector(c"release"));

@@ -7,9 +7,13 @@
 	<true/>
 
 	<!-- Powerbox. A folder only becomes visible to the app after the person
-	     picks it in an NSOpenPanel; the sandbox extension lives for the
-	     process, which is exactly how long a VOID folder grant lives. -->
+	     picks it in an NSOpenPanel; persistent app-scope bookmarks allow
+	     saved library files to remain accessible across app restarts. -->
 	<key>com.apple.security.files.user-selected.read-write</key>
+	<true/>
+	<key>com.apple.security.files.bookmarks.app-scope</key>
+	<true/>
+	<key>com.apple.security.files.downloads.read-only</key>
 	<true/>
 
 	<!-- Required. A sandboxed process cannot reach gemini.google.com, or any

@@ -43,6 +43,8 @@ mod open_panel;
 mod permissions;
 mod user_agent;
 mod window_drag;
+#[cfg(not(target_os = "android"))]
+mod window_state;
 
 const BUNDLED_INDEX_HTML: &str = include_str!("../dist/index.html");
 const BUNDLED_VOID_JSON: &str = include_str!("../void.json");
@@ -272,6 +274,15 @@ fn start_app(config: VoidConfig) -> wry::Result<()> {
     #[cfg(all(feature = "audio", not(target_os = "android")))]
     native_bridge::configure_audio(config.dolby_atmos, &title);
 
+    #[cfg(all(feature = "max", feature = "audio", not(target_os = "android")))]
+    native_bridge::restore_audio_bookmarks();
+
+    #[cfg(not(target_os = "android"))]
+    let state_file_path = window_state::window_state_path(&title);
+    #[cfg(not(target_os = "android"))]
+    let initial_window_state =
+        window_state::WindowState::load_from(&state_file_path).unwrap_or_default();
+
     let mut event_loop_builder = EventLoopBuilder::<native_bridge::UserEvent>::with_user_event();
     let event_loop = event_loop_builder.build();
     let proxy = event_loop.create_proxy();
@@ -281,6 +292,12 @@ fn start_app(config: VoidConfig) -> wry::Result<()> {
         // Keep real OS title bars so close/minimize/maximize and dragging use
         // the window manager instead of timing-sensitive webview IPC.
         .with_decorations(true);
+
+    #[cfg(not(target_os = "android"))]
+    {
+        // Build hidden first so restored size/position/state apply with zero resize flicker.
+        window_builder = window_builder.with_visible(false);
+    }
 
     #[cfg(target_os = "macos")]
     {
@@ -297,19 +314,68 @@ fn start_app(config: VoidConfig) -> wry::Result<()> {
     }
 
     #[cfg(not(target_os = "android"))]
-    if config.width.is_some() || config.height.is_some() {
-        let width = config.width.unwrap_or(1200.0);
-        let height = config.height.unwrap_or(780.0);
-        window_builder = window_builder.with_inner_size(LogicalSize::new(width, height));
+    {
+        let start_w = initial_window_state.width.or(config.width);
+        let start_h = initial_window_state.height.or(config.height);
+        if start_w.is_some() || start_h.is_some() {
+            window_builder = window_builder.with_inner_size(LogicalSize::new(
+                start_w.unwrap_or(1200.0),
+                start_h.unwrap_or(780.0),
+            ));
+        }
     }
 
-    if config.fullscreen {
+    let start_fullscreen = if config.fullscreen {
+        true
+    } else {
+        #[cfg(not(target_os = "android"))]
+        {
+            initial_window_state.fullscreen
+        }
+        #[cfg(target_os = "android")]
+        {
+            false
+        }
+    };
+    if start_fullscreen {
         window_builder = window_builder.with_fullscreen(Some(Fullscreen::Borderless(None)));
     }
 
     let window = window_builder
         .build(&event_loop)
         .expect("Failed to create window");
+
+    #[cfg(not(target_os = "android"))]
+    let mut window_state_tracker = {
+        let displays: Vec<window_state::DisplayRect> = window
+            .available_monitors()
+            .map(|m| {
+                let scale = m.scale_factor().max(1.0);
+                let pos = m.position().to_logical::<i32>(scale);
+                let size = m.size().to_logical::<i32>(scale);
+                window_state::DisplayRect {
+                    x: pos.x,
+                    y: pos.y,
+                    width: size.width,
+                    height: size.height,
+                }
+            })
+            .collect();
+        let clamped = initial_window_state.clamp_to_displays(&displays);
+        if !start_fullscreen {
+            if let (Some(w), Some(h)) = (clamped.width, clamped.height) {
+                window.set_inner_size(LogicalSize::new(w, h));
+            }
+            if let (Some(x), Some(y)) = (clamped.x, clamped.y) {
+                window.set_outer_position(tao::dpi::LogicalPosition::new(x as f64, y as f64));
+            }
+            if clamped.maximized {
+                window.set_maximized(true);
+            }
+        }
+        window.set_visible(true);
+        window_state::WindowStateTracker::new(state_file_path, clamped)
+    };
 
     #[cfg(target_os = "macos")]
     #[allow(unused_mut, unused_variables)]
@@ -584,6 +650,29 @@ fn start_app(config: VoidConfig) -> wry::Result<()> {
                 let _ = response.send(selected);
             }
             #[cfg(all(feature = "max", feature = "audio", not(target_os = "android")))]
+            Event::UserEvent(native_bridge::UserEvent::GrantAudioFolderAccess {
+                suggested_dir,
+                response,
+            }) => {
+                #[cfg(target_os = "macos")]
+                let selected = open_panel::pick_folder_at(
+                    "Choose your music folder to restore access",
+                    suggested_dir.as_deref(),
+                );
+                #[cfg(not(target_os = "macos"))]
+                let selected = {
+                    let mut dialog =
+                        FileDialog::new().set_title("Choose your music folder to restore access");
+                    if let Some(dir) = suggested_dir.as_deref() {
+                        dialog = dialog.set_directory(dir);
+                    }
+                    dialog
+                        .pick_folder()
+                        .map(|path| path.to_string_lossy().into_owned())
+                };
+                let _ = response.send(selected);
+            }
+            #[cfg(all(feature = "max", feature = "audio", not(target_os = "android")))]
             Event::UserEvent(native_bridge::UserEvent::FileDrop { paths }) => {
                 let current_origin = webview
                     .url()
@@ -617,6 +706,7 @@ fn start_app(config: VoidConfig) -> wry::Result<()> {
             #[cfg(not(target_os = "android"))]
             Event::UserEvent(native_bridge::UserEvent::Shortcut(action)) => match action {
                 native_bridge::ShortcutAction::Quit | native_bridge::ShortcutAction::Close => {
+                    window_state_tracker.flush_now();
                     #[cfg(all(feature = "audio", not(target_os = "android")))]
                     native_bridge::shutdown_audio();
                     #[cfg(all(feature = "max", not(target_os = "android")))]
@@ -632,7 +722,9 @@ fn start_app(config: VoidConfig) -> wry::Result<()> {
                     } else {
                         Some(Fullscreen::Borderless(None))
                     };
+                    let is_fullscreen = next.is_some();
                     window.set_fullscreen(next);
+                    window_state_tracker.record_fullscreen(is_fullscreen);
                 }
                 native_bridge::ShortcutAction::Reload => {
                     let _ = webview.evaluate_script("window.location.reload();");
@@ -660,14 +752,60 @@ fn start_app(config: VoidConfig) -> wry::Result<()> {
             Event::UserEvent(native_bridge::UserEvent::NavigateInApp { url }) => {
                 let _ = webview.load_url(&url);
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(not(target_os = "android"))]
             Event::MainEventsCleared => {
+                window_state_tracker.flush_if_due();
+                let mut next_deadline = window_state_tracker.next_flush_deadline();
                 // Follow the pointer for as long as the button stays down.
-                if drag_session.is_some() && window_drag::primary_button_released() {
-                    drag_session = None;
-                } else if let Some(session) = drag_session.as_mut() {
-                    session.update();
-                    *control_flow = ControlFlow::WaitUntil(Instant::now() + window_drag::TICK);
+                #[cfg(target_os = "macos")]
+                {
+                    if drag_session.is_some() && window_drag::primary_button_released() {
+                        drag_session = None;
+                    } else if let Some(session) = drag_session.as_mut() {
+                        session.update();
+                        let drag_deadline = Instant::now() + window_drag::TICK;
+                        next_deadline = Some(match next_deadline {
+                            Some(existing) if existing < drag_deadline => existing,
+                            _ => drag_deadline,
+                        });
+                    }
+                }
+                if let Some(deadline) = next_deadline {
+                    *control_flow = ControlFlow::WaitUntil(deadline);
+                }
+            }
+            #[cfg(not(target_os = "android"))]
+            Event::WindowEvent {
+                event: WindowEvent::Resized(size),
+                ..
+            } => {
+                let scale = window.scale_factor().max(1.0);
+                let logical = size.to_logical::<f64>(scale);
+                window_state_tracker.record_resize(
+                    logical.width,
+                    logical.height,
+                    window.is_maximized(),
+                    window.fullscreen().is_some(),
+                );
+                if let Some(deadline) = window_state_tracker.next_flush_deadline() {
+                    *control_flow = ControlFlow::WaitUntil(deadline);
+                }
+            }
+            #[cfg(not(target_os = "android"))]
+            Event::WindowEvent {
+                event: WindowEvent::Moved(pos),
+                ..
+            } => {
+                let scale = window.scale_factor().max(1.0);
+                let logical = pos.to_logical::<i32>(scale);
+                window_state_tracker.record_move(
+                    logical.x,
+                    logical.y,
+                    window.is_maximized(),
+                    window.fullscreen().is_some(),
+                );
+                if let Some(deadline) = window_state_tracker.next_flush_deadline() {
+                    *control_flow = ControlFlow::WaitUntil(deadline);
                 }
             }
             // Never keep a raw NSWindow pointer past the window it belongs to.
@@ -680,6 +818,8 @@ fn start_app(config: VoidConfig) -> wry::Result<()> {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
+                #[cfg(not(target_os = "android"))]
+                window_state_tracker.flush_now();
                 #[cfg(all(feature = "audio", not(target_os = "android")))]
                 native_bridge::shutdown_audio();
                 #[cfg(all(feature = "max", not(target_os = "android")))]

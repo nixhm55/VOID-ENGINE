@@ -107,6 +107,10 @@ pub(crate) fn normalize_local_source(raw: &str) -> io::Result<PathBuf> {
         }
     };
 
+    // Activate any persisted macOS Security-Scoped Bookmark before stat/open
+    // so tracks imported before Cmd + Q remain readable without os error 1.
+    super::bookmarks::ensure_access_for_path(&candidate);
+
     if !candidate.exists() {
         let has_sep = trimmed.contains('/') || trimmed.contains('\\');
         if !has_sep && !lower.starts_with("file://") {

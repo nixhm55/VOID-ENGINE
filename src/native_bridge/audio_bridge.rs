@@ -1,5 +1,6 @@
 use super::{
     audio::{
+        bookmarks,
         dsp::EqBandSpec,
         metadata,
         native_atmos::{
@@ -51,8 +52,19 @@ pub(crate) fn supported_audio_extensions() -> &'static [&'static str] {
     metadata::SUPPORTED_AUDIO_EXTENSIONS
 }
 
+pub(crate) fn restore_bookmarks() {
+    bookmarks::restore_all_bookmarks();
+}
+
 pub(crate) fn expand_dropped_audio_paths(paths: &[std::path::PathBuf]) -> Vec<String> {
-    metadata::collect_audio_paths(paths)
+    let raw_strs: Vec<String> = paths
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    bookmarks::record_bookmarks_for_paths(&raw_strs);
+    let expanded = metadata::collect_audio_paths(paths);
+    bookmarks::record_bookmarks_for_paths(&expanded);
+    expanded
 }
 
 fn verify_origin(origin: &str) -> Result<(), (String, &'static str)> {
@@ -365,10 +377,48 @@ pub(crate) fn handle(
                     ));
                 }
             };
+            let raw_strs: Vec<String> = raw_paths
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            bookmarks::record_bookmarks_for_paths(&raw_strs);
             let expanded = metadata::collect_audio_paths(&raw_paths);
+            bookmarks::record_bookmarks_for_paths(&expanded);
             Ok(Value::Array(
                 expanded.into_iter().map(Value::String).collect(),
             ))
+        }
+        "audio.grantFolderAccess" => {
+            let suggested_dir = args
+                .get("suggestedDir")
+                .or_else(|| args.get("path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let (tx, rx) = std::sync::mpsc::channel();
+            proxy
+                .send_event(UserEvent::GrantAudioFolderAccess {
+                    suggested_dir,
+                    response: tx,
+                })
+                .map_err(|_| (
+                    "Could not open the native folder access picker.".to_string(),
+                    "InvalidStateError",
+                ))?;
+            match rx.recv_timeout(std::time::Duration::from_secs(300)) {
+                Ok(Some(path)) => {
+                    bookmarks::record_bookmark(std::path::Path::new(&path));
+                    Ok(json!({ "granted": true, "path": path }))
+                }
+                Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    Ok(json!({ "granted": false, "path": null }))
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err((
+                    "Timed out waiting for folder access selection.".to_string(),
+                    "AbortError",
+                )),
+            }
         }
         "audio.preloadTrack" => {
             let source = args
@@ -377,6 +427,9 @@ pub(crate) fn handle(
                 .or_else(|| args.get("url"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
+            if !source.is_empty() && !source.starts_with("http://") && !source.starts_with("https://") {
+                bookmarks::ensure_access_for_path(std::path::Path::new(source));
+            }
             let queued = preload_truehd_background(source);
             Ok(json!({ "ok": true, "queued": queued }))
         }
